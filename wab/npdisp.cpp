@@ -10,13 +10,14 @@
 #include	<map>
 #include	<vector>
 #include	<unordered_set>
+#include	<stdio.h>
+#include	<stdarg.h>
 
 #include	"pccore.h"
 #include	"wab.h"
 #include	"statsave.h"
 #include	"dosio.h"
 #include	"cpucore.h"
-#include	"pccore.h"
 #include	"iocore.h"
 #include	"soundmng.h"
 
@@ -45,6 +46,9 @@
 #include	"npdisp_statsave.h"
 #include	"npdisp_rle.h"
 #include	"npdisp_mem.h"
+#if defined(SUPPORT_NPDISP_GDIPATCH)
+#include	"npdisp_gdipatch_api.h"
+#endif
 #include	"npdisp_palette.h"
 #include	"npdisp_gdioutput.h"
 #include	"npdisp_gdibitblt.h"
@@ -197,32 +201,82 @@ static void trace_fmt_exOGL(const char* fmt, ...)
 static void npdisp_releaseScreen(bool resize = false, bool preserveCursor = false);
 static void npdisp_createScreen(bool resize, bool preserveCursor);
 static void npdisp_createStockGdiObjects(void);
-static void npdisp_bitmap_gc_collect(void);
-static bool npdisp_brush_gc_collect(void);
 
 NPDISP npdisp = { 0 };
 NPDISP_WINDOWS npdispwin = { 0 };
 
-// GDIがブラシやビットマップを捨てないことがある。GC的な仕組みによって出来るだけ自動で捨てるようにする。
-static std::map<UINT32, UINT32> npdisp_bitmap_gc_entries; // bitmap key -> physical address
-static std::map<UINT32, UINT32> npdisp_brush_gc_entries;  // physical address -> brush key
+// ペン・ブラシの詳細診断。必要な場合はビルド時に1を指定する。
+#ifndef NPDISP_GDI_DIAGNOSTICS
+#define NPDISP_GDI_DIAGNOSTICS 0
+#endif
 
-static void npdisp_gdi_gc_clear(void)
+#if 0
+static void npdisp_gdi_log(const char* fmt, ...)
 {
-	npdisp_bitmap_gc_entries.clear();
-	npdisp_brush_gc_entries.clear();
+	char buf[1024] = { 0 };
+	va_list ap;
+	va_start(ap, fmt);
+	_vsnprintf(buf, sizeof(buf) - 2, fmt, ap);
+	va_end(ap);
+	buf[sizeof(buf) - 2] = 0;
+	strcat(buf, "\n");
+	OutputDebugStringA(buf);
+}
+#else
+#define	npdisp_gdi_log(s)	(void)s
+#endif
+
+#if NPDISP_GDI_DIAGNOSTICS
+static UINT32 npdisp_gdi_diag_seq = 0;
+static UINT32 npdisp_gdi_diag_commits = 0;
+// デバッガで1を設定すると、次のペン・ブラシ処理終了時に一覧を出力する。
+static volatile int npdisp_gdi_diag_dump_requested = 0;
+
+static UINT32 npdisp_gdi_diag_hash(UINT32 h, const void* ptr, UINT32 bytes)
+{
+	const UINT8* p = (const UINT8*)ptr;
+	for (UINT32 i = 0; i < bytes; i++) h = (h ^ p[i]) * 16777619U;
+	return h;
 }
 
-static void npdisp_bitmap_gc_track(UINT32 key, UINT32 lpOutObjAddr)
+// パターン比較と同じく行末パディングを除外する。ハッシュは診断専用。
+static UINT32 npdisp_gdi_diag_patternHash(const NPDISP_HOSTPATTERNBITMAP* p)
 {
-	if (!key || !lpOutObjAddr) return;
-	npdisp_bitmap_gc_entries[key] = lpOutObjAddr;
+	const int w = p->biHeader.biWidth;
+	const int h = p->biHeader.biHeight;
+	const UINT32 bpp = p->biHeader.biBitCount;
+	if (w <= 0 || w > 8 || h == 0 || h < -8 || h > 8 || !bpp || bpp > 32) return 0;
+	const UINT32 height = h < 0 ? -h : h;
+	const UINT32 rowBytes = (w * bpp + 7) / 8;
+	const UINT32 stride = ((w * bpp + 31) / 32) * 4;
+	if (stride * height > sizeof(p->bmBits)) return 0;
+	UINT32 hash = 2166136261U;
+	for (UINT32 y = 0; y < height; y++) hash = npdisp_gdi_diag_hash(hash, p->bmBits + y * stride, rowBytes);
+	if (bpp <= 8) {
+		const UINT32 colors = p->biHeader.biClrUsed ? p->biHeader.biClrUsed : (1U << bpp);
+		if (colors > 256) return 0;
+		hash = npdisp_gdi_diag_hash(hash, p->pal, colors * sizeof(RGBQUAD));
+	}
+	return hash;
 }
 
-static void npdisp_bitmap_gc_forget(UINT32 key)
+static void npdisp_gdi_diag_dump(const char* reason)
 {
-	if (key) npdisp_bitmap_gc_entries.erase(key);
+	npdisp_gdi_log("NPGDI DUMP BEGIN seq=%u reason=%s brushes=%u pens=%u bitmaps=%u", npdisp_gdi_diag_seq, reason, (UINT32)npdispwin.brushes.size(), (UINT32)npdispwin.pens.size(), (UINT32)npdispwin.bitmaps.size());
+	for (auto it = npdispwin.brushes.begin(); it != npdispwin.brushes.end(); ++it) {
+		const NPDISP_HOSTBRUSH& b = it->second;
+		npdisp_gdi_log("NPGDI LIVE BRUSH key=%u ref=%u style=%d color=%08X hatch=%u bk=%08X actual=%08X actual2=%08X bpp=%u hash=%08X handle=%p", it->first, b.refCount, (int)b.lbrush.lbStyle, (UINT32)b.lbrush.lbColor, (UINT32)b.lbrush.lbHatch, (UINT32)b.lbrush.lbBkColor, b.actualColor, b.actualColor2, (UINT32)b.pattern.biHeader.biBitCount, npdisp_gdi_diag_patternHash(&b.pattern), (void*)b.brs);
+	}
+	for (auto it = npdispwin.pens.begin(); it != npdispwin.pens.end(); ++it) {
+		const NPDISP_HOSTPEN& p = it->second;
+		npdisp_gdi_log("NPGDI LIVE PEN key=%u ref=%u style=%d color=%08X width=%d actual=%08X handle=%p", it->first, p.refCount, (int)p.lpen.opnStyle, (UINT32)p.lpen.lopnColor, (int)p.lpen.lopnWidth.x, p.actualColor, (void*)p.pen);
+	}
+	npdisp_gdi_log("NPGDI DUMP END seq=%u", npdisp_gdi_diag_seq);
 }
+
+#else
+#define npdisp_gdi_diag_dump(reason) ((void)0)
+#endif
 
 void npdisp_setDirty(int x1, int y1, int x2, int y2)
 {
@@ -381,10 +435,10 @@ void npdispcs_shutdown(void)
 
 // *** エクスポート関数処理 *****************
 
-static void npdisp_func_NP2Initialize(UINT16 dpiX, UINT16 dpiY, UINT16 width, UINT16 height, UINT16 bpp, UINT8 isWin9x, UINT16 vramSelector, UINT32 bmpinfoAddr, UINT32 beginAccessAddr, UINT32 endAccessAddr, UINT32 dcibufAddr, UINT32 dciBeginAccessAddr, UINT32 dciEndAccessAddr, UINT32 dciDestroySurfaceAddr, UINT32 vramLinearAddr, UINT32 vramPhysicalAddr, UINT32 ddCallbacksAddr, UINT32 ddSurfaceCallbacksAddr, UINT32 ddHalInfoAddr, UINT32 ddModeInfoAddr, UINT32 ddPaletteCallbacksAddr, UINT32 ddVidMemAddr, UINT32 ddBridgeInfoAddr, UINT32 d3dGlobalDriverDataAddr, UINT32 d3dHalCallbacksAddr)
+static void npdisp_func_NP2Initialize(UINT16 dpiX, UINT16 dpiY, UINT16 width, UINT16 height, UINT16 bpp, UINT8 isWin9x, UINT8 isWin30, UINT16 vramSelector, UINT32 bmpinfoAddr, UINT32 beginAccessAddr, UINT32 endAccessAddr, UINT32 dcibufAddr, UINT32 dciBeginAccessAddr, UINT32 dciEndAccessAddr, UINT32 dciDestroySurfaceAddr, UINT32 vramLinearAddr, UINT32 vramPhysicalAddr, UINT32 ddCallbacksAddr, UINT32 ddSurfaceCallbacksAddr, UINT32 ddHalInfoAddr, UINT32 ddModeInfoAddr, UINT32 ddPaletteCallbacksAddr, UINT32 ddVidMemAddr, UINT32 ddBridgeInfoAddr, UINT32 d3dGlobalDriverDataAddr, UINT32 d3dHalCallbacksAddr)
 {
 	bool resize = npdisp.enabled && npdisp.active;
-	npdisp_gdi_gc_clear();
+	npdisp_gdi_diag_dump("INITIALIZE");
 
 	npdisp.gdiInfoAddr = 0;
 	npdisp.pDeviceAddr = 0;
@@ -430,10 +484,18 @@ static void npdisp_func_NP2Initialize(UINT16 dpiX, UINT16 dpiY, UINT16 width, UI
 #endif
 	if (npdisp.version >= 4) {
 		npdisp.isWin9x = isWin9x;
+		npdisp.isWin30 = isWin30;
 	}
 	else {
 		npdisp.isWin9x = 0;
+		npdisp.isWin30 = 0;
 	}
+
+	// Win3.0の256色モードの初期化時だけ固定グレーの順序が逆なので更新
+	npdisp_palette_setStaticGray(npdisp.isWin30);
+
+	TRACEOUT(("NPDISP INIT OS flags=%04x Win30=%u Win9x=%u bpp=%u",
+		winFlags, npdisp.isWin30, npdisp.isWin9x, npdisp.bpp));
 	if (npdisp.version >= 5) {
 		npdisp.mm_vramPhysicalAddr = vramPhysicalAddr;
 		npdisp.mm_bmpinfoAddr = bmpinfoAddr;
@@ -617,8 +679,19 @@ static UINT16 npdisp_func_Enable_GDIINFO(NPDISP_GDIINFO* lpDevInfo, UINT16 wStyl
 	lpDevInfo->dpVertSize = 150 * virtualHeight / 400;
 	lpDevInfo->dpHorzRes = npdisp.width;
 	lpDevInfo->dpVertRes = npdisp.height;
-	lpDevInfo->dpNumBrushes = -1;
-	lpDevInfo->dpNumPens = -1;// 16 * 5;
+	// dpNumBrushesとdpNumPensはハードウェアが専用で持っているペンとブラシの数　実際に使える色の数とは関係ない
+	if (npdisp.bpp == 1) {
+		lpDevInfo->dpNumBrushes = 2;
+		lpDevInfo->dpNumPens = 2;
+	}
+	else if (npdisp.bpp == 4) {
+		lpDevInfo->dpNumBrushes = 16;
+		lpDevInfo->dpNumPens = 16;
+	}
+	else {
+		lpDevInfo->dpNumBrushes = 20;
+		lpDevInfo->dpNumPens = 20;
+	}
 	lpDevInfo->futureuse = 0;
 	lpDevInfo->dpNumFonts = 0;
 	lpDevInfo->dpDEVICEsize = sizeof(NPDISP_PDEVICE);
@@ -854,18 +927,114 @@ static UINT32 npdisp_func_SelectBitmap(UINT32 lpDeviceAddr, UINT32 lpPrevBitmapA
 	// 意味ありげな関数だが何もしなくてよい
 	return 1;
 }
+// ホスト管理DDBからGDI管理のメモリビットマップへ画素を転送する
+static UINT32 npdisp_copyDDBToMemoryBitmap(UINT32 lpDestBitmapAddr, UINT32 lpSrcBitmapAddr)
+{
+	NPDISP_PBITMAP_EXT dst = { 0 };
+	NPDISP_PBITMAP_EXT src = { 0 };
+	if (!lpSrcBitmapAddr ||
+		!npdisp_readPBitmap(&dst, lpDestBitmapAddr, false) ||
+		!npdisp_readPBitmap(&src, lpSrcBitmapAddr, false)) return 0;
+	if (dst.bmType != 0 || src.bmType != NPDISP_DEVTYPE_DDB ||
+		!dst.bmBitsAddr || !src.ddbmpKey ||
+		dst.bmPlanes != 1 || src.bmPlanes != 1 ||
+		dst.bmBitsPixel != src.bmBitsPixel ||
+		dst.bmWidth <= 0 || dst.bmHeight <= 0 ||
+		dst.bmWidth != src.bmWidth ||
+		dst.bmHeight != (src.bmHeight < 0 ? -src.bmHeight : src.bmHeight)) return 0;
+
+	auto srcIt = npdispwin.bitmaps.find(src.ddbmpKey);
+	if (srcIt == npdispwin.bitmaps.end()) return 0;
+	NPDISP_WINDOWS_BMPHDC* bmp = &srcIt->second.bmphdc;
+	if (!bmp->pBits || !bmp->lpbi || bmp->hBmpDDB) return 0;
+
+	const int bpp = dst.bmBitsPixel == 15 ? 16 : dst.bmBitsPixel;
+	if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return 0;
+	const BITMAPINFOHEADER& bi = bmp->lpbi->bmiHeader;
+	if (bi.biWidth != dst.bmWidth ||
+		(bi.biHeight != dst.bmHeight && bi.biHeight != -dst.bmHeight) ||
+		bi.biPlanes != 1 || bi.biBitCount != bpp) return 0;
+
+	const int rowBytes = (dst.bmWidth * bpp + 7) / 8;
+	const int dstStride = dst.bmWidthBytes;
+	if (dstStride < rowBytes || bmp->stride < (UINT32)rowBytes) return 0;
+
+	// GDIの描画が保留されている場合に備えて画素の読み出し前に同期する
+	GdiFlush();
+	if (npdisp_isSpecialDDB(&src)) {
+		// 特殊DDBはゲスト側で画素を書き換える場合がある
+		UINT8 bits[64];
+		if (src.bmWidth != 8 || (src.bmHeight != 8 && src.bmHeight != -8) || bpp != 8 || bmp->stride != 8 ||
+			!npdisp_readMemory(bits, src.bmBitsAddr, sizeof(bits))) return 0;
+		memcpy(bmp->pBits, bits, sizeof(bits));
+	}
+
+	const UINT16 bitsSel = (UINT16)(dst.bmBitsAddr >> 16);
+	const UINT32 bitsOfs = dst.bmBitsAddr & 0xffff;
+	if (!bitsSel) return 0;
+	// 通常のメモリビットマップはWORD境界、ホストDIBはDWORD境界
+	// パレット番号を含めて画素をそのまま転送する
+	for (int y = 0; y < dst.bmHeight; y++) {
+		UINT32 sel = bitsSel;
+		UINT32 ofs = bitsOfs + (UINT32)y * dstStride;
+		if (dst.bmSegmentIndex && dst.bmScanSegment) {
+			sel += (UINT32)(y / dst.bmScanSegment) * dst.bmSegmentIndex;
+			ofs = bitsOfs + (UINT32)(y % dst.bmScanSegment) * dstStride;
+		}
+		if (sel > 0xffff) return 0;
+		const int srcY = bi.biHeight < 0 ? y : dst.bmHeight - 1 - y;
+		UINT8* row = (UINT8*)bmp->pBits + (UINT32)srcY * bmp->stride;
+		if (!npdisp_writeMemoryWith32Offset(row, (UINT16)sel, ofs, rowBytes)) return 0;
+	}
+	return (UINT32)dstStride * dst.bmHeight;
+}
+
+static bool npdisp_readBitmapBitsRows(UINT8* dst, UINT32 lpBitsAddr, int remain, int stride, int memstride, bool filler)
+{
+	if (remain <= 0) return true;
+	if (stride <= 0 || memstride <= 0) return false;
+	const int rows = (remain - 1) / stride + 1;
+	const UINT16 selector = (UINT16)(lpBitsAddr >> 16);
+	if (!filler && stride == memstride && rows <= 0x7fffffff / stride) {
+		int size = rows * stride;
+		UINT32 offset = lpBitsAddr & 0xffff;
+		if (!npdisp_preloadMemoryWith32Offset(selector, offset, size)) return false;
+		return npdisp_readMemoryWith32Offset(dst, selector, offset, size) != 0;
+	}
+	for (int pass = 0; pass < 2; pass++) {
+		UINT32 offset = lpBitsAddr & 0xffff;
+		for (int i = 0; i < rows; i++) {
+			if (filler) {
+				UINT32 remainSegment = 0xffff - (offset & 0xffff);
+				if (remainSegment < memstride) offset += remainSegment;
+			}
+			if (pass == 0) {
+				if (!npdisp_preloadMemoryWith32Offset(selector, offset, stride)) return false;
+			}
+			else {
+				if (!npdisp_readMemoryWith32Offset(dst + (size_t)i * stride, selector, offset, stride)) return false;
+			}
+			offset += memstride;
+		}
+	}
+	return true;
+}
+
 static UINT32 npdisp_func_BitmapBits(UINT32 lpDeviceAddr, UINT32 fFlags, UINT32 dwCount, UINT32 lpBitsAddr)
 {
 	UINT32 copyCount = dwCount;
 	//return copyCount;
 	if (lpDeviceAddr) {
 		UINT16 type;
-		npdisp_readMemory(&type, lpDeviceAddr, 2);
-		if (npdisp_isDisplayDevice(lpDeviceAddr)) {
+		if (!npdisp_readMemory(&type, lpDeviceAddr, 2)) return 0;
+		bool isDisplayDevice = npdisp_isDisplayDevice(lpDeviceAddr);
+		if (npdisp.longjmpnum) return 0;
+		if (isDisplayDevice) {
 			// Display
 			if (fFlags == NPDISP_DBB_COPY) {
 				copyCount = 0;
 				auto it = npdispwin.bitmaps.find(npdisp_getBitmapKey(lpBitsAddr));
+				if (npdisp.longjmpnum) return 0;
 				if (it != npdispwin.bitmaps.end()) {
 					NPDISP_HOSTBITMAP* hostbmpSrc = &(it->second);
 					if (hostbmpSrc->bmphdc.lpbi->bmiHeader.biWidth == npdisp.width &&
@@ -881,16 +1050,7 @@ static UINT32 npdisp_func_BitmapBits(UINT32 lpDeviceAddr, UINT32 fFlags, UINT32 
 				int stride = ((npdisp.width * npdisp.bpp + 31) / 32) * 4;
 				int memstride = ((npdisp.width * npdisp.bpp + 15) / 16) * 16 / 8; // lpBitsはWORDアライメント前提
 				int remain = min(copyCount, stride * npdisp.height);
-				UINT32 selector = (lpBitsAddr >> 16) & 0xffff;
-				UINT32 offset = lpBitsAddr & 0xffff;
-				UINT8 *pBitsDst = (UINT8*)npdispwin.pBits;
-				for (int i = 0; remain > 0; i++) {
-					int size = (remain < stride) ? remain : stride;
-					npdisp_readMemoryWith32Offset(pBitsDst, selector, offset, stride);
-					remain -= stride;
-					pBitsDst += stride;
-					offset += memstride;
-				}
+				if (!npdisp_readBitmapBitsRows((UINT8*)npdispwin.pBits, lpBitsAddr, remain, stride, memstride, false)) return 0;
 			}
 			else if (fFlags == NPDISP_DBB_GET) {
 				int stride = ((npdisp.width * npdisp.bpp + 31) / 32) * 4;
@@ -901,7 +1061,7 @@ static UINT32 npdisp_func_BitmapBits(UINT32 lpDeviceAddr, UINT32 fFlags, UINT32 
 				UINT8* pBitsDst = (UINT8*)npdispwin.pBits;
 				for (int i = 0; remain > 0; i++) {
 					int size = (remain < stride) ? remain : stride;
-					npdisp_writeMemoryWith32Offset(pBitsDst, selector, offset, stride);
+					if (!npdisp_writeMemoryWith32Offset(pBitsDst, selector, offset, stride)) return 0;
 					remain -= stride;
 					pBitsDst += stride;
 					offset += memstride;
@@ -911,11 +1071,16 @@ static UINT32 npdisp_func_BitmapBits(UINT32 lpDeviceAddr, UINT32 fFlags, UINT32 
 		else {
 			// DDB
 			auto it = npdispwin.bitmaps.find(npdisp_getBitmapKey(lpDeviceAddr));
+			if (npdisp.longjmpnum) return 0;
 			NPDISP_HOSTBITMAP *hostbmp = (it != npdispwin.bitmaps.end()) ? &(it->second) : NULL;
+			if (!hostbmp && fFlags == NPDISP_DBB_COPY) {
+				return npdisp_copyDDBToMemoryBitmap(lpDeviceAddr, lpBitsAddr);
+			}
 			if (hostbmp) {
 				if (fFlags == NPDISP_DBB_COPY) {
 					copyCount = 0;
 					auto srcIt = npdispwin.bitmaps.find(npdisp_getBitmapKey(lpBitsAddr));
+					if (npdisp.longjmpnum) return 0;
 					if (srcIt != npdispwin.bitmaps.end()) {
 						NPDISP_HOSTBITMAP* hostbmpSrc = &(srcIt->second);
 						if (hostbmpSrc->bmphdc.lpbi->bmiHeader.biWidth == hostbmp->bmphdc.lpbi->bmiHeader.biWidth &&
@@ -935,16 +1100,7 @@ static UINT32 npdisp_func_BitmapBits(UINT32 lpDeviceAddr, UINT32 fFlags, UINT32 
 					int height = hostbmp->bmphdc.lpbi->bmiHeader.biHeight;
 					if (height < 0) height = -height;
 					int remain = min(copyCount, stride * height);
-					UINT32 selector = (lpBitsAddr >> 16) & 0xffff;
-					UINT32 offset = lpBitsAddr & 0xffff;
-					UINT8* pBitsDst = (UINT8*)hostbmp->bmphdc.pBits;
-					for (int i = 0; remain > 0; i++) {
-						int size = (remain < stride) ? remain : stride;
-						npdisp_readMemoryWith32Offset(pBitsDst, selector, offset, stride);
-						remain -= stride;
-						pBitsDst += stride;
-						offset += memstride;
-					}
+					if (!npdisp_readBitmapBitsRows((UINT8*)hostbmp->bmphdc.pBits, lpBitsAddr, remain, stride, memstride, false)) return 0;
 				}
 				else if (fFlags == NPDISP_DBB_GET) {
 					int stride = ((hostbmp->bmphdc.lpbi->bmiHeader.biWidth * hostbmp->bmphdc.lpbi->bmiHeader.biBitCount + 31) / 32) * 4;
@@ -957,7 +1113,7 @@ static UINT32 npdisp_func_BitmapBits(UINT32 lpDeviceAddr, UINT32 fFlags, UINT32 
 					UINT8* pBitsSrc = (UINT8*)hostbmp->bmphdc.pBits;
 					for (int i = 0; remain > 0; i++) {
 						int size = (remain < stride) ? remain : stride;
-						npdisp_writeMemoryWith32Offset(pBitsSrc, selector, offset, stride);
+						if (!npdisp_writeMemoryWith32Offset(pBitsSrc, selector, offset, stride)) return 0;
 						remain -= stride;
 						pBitsSrc += stride;
 						offset += memstride;
@@ -969,18 +1125,7 @@ static UINT32 npdisp_func_BitmapBits(UINT32 lpDeviceAddr, UINT32 fFlags, UINT32 
 					int height = hostbmp->bmphdc.lpbi->bmiHeader.biHeight;
 					if (height < 0) height = -height;
 					int remain = min(copyCount, stride * height);
-					UINT32 selector = (lpBitsAddr >> 16) & 0xffff;
-					UINT32 offset = lpBitsAddr & 0xffff;
-					UINT8* pBitsDst = (UINT8*)hostbmp->bmphdc.pBits;
-					for (int i = 0; remain > 0; i++) {
-						UINT32 remainSegment = 0xffff - (offset & 0xffff);
-						if (remainSegment < memstride) offset += remainSegment;
-						int size = (remain < stride) ? remain : stride;
-						npdisp_readMemoryWith32Offset(pBitsDst, selector, offset, stride);
-						remain -= stride;
-						pBitsDst += stride;
-						offset += memstride;
-					}
+					if (!npdisp_readBitmapBitsRows((UINT8*)hostbmp->bmphdc.pBits, lpBitsAddr, remain, stride, memstride, true)) return 0;
 				}
 				if (fFlags == NPDISP_DBB_COPY || fFlags == NPDISP_DBB_SET || fFlags == NPDISP_DBB_SETWITHFILLER) {
 					NPDISP_PBITMAP_EXT syncPBmp = { 0 };
@@ -990,7 +1135,7 @@ static UINT32 npdisp_func_BitmapBits(UINT32 lpDeviceAddr, UINT32 fFlags, UINT32 
 							const int ddbWidth = syncPBmp.bmWidth;
 							const int ddbHeight = (syncPBmp.bmHeight >= 0) ? syncPBmp.bmHeight : -syncPBmp.bmHeight;
 							const int ddbSize = ddbWidth * ddbHeight * syncPBmp.bmBitsPixel / 8;
-							npdisp_writeMemory(hostbmp->bmphdc.pBits, syncPBmp.bmBitsAddr, ddbSize);
+							if (!npdisp_writeMemory(hostbmp->bmphdc.pBits, syncPBmp.bmBitsAddr, ddbSize)) return 0;
 						}
 					}
 				}
@@ -1142,7 +1287,12 @@ static bool npdisp_isSamePatternBrush(const NPDISP_HOSTPATTERNBITMAP* a, const N
 		if (colorsA > 256 || colorsA != colorsB) return false;
 		if (memcmp(a->pal, b->pal, sizeof(RGBQUAD) * colorsA) != 0) return false;
 	}
-	return memcmp(a->bmBits, b->bmBits, bitsSize) == 0;
+	// DIBの行末パディングは描画内容に含まれない
+	const UINT32 rowBytes = ((UINT32)width * a->biHeader.biBitCount + 7) / 8;
+	for (int y = 0; y < height; y++) {
+		if (memcmp(a->bmBits + y * stride, b->bmBits + y * stride, rowBytes) != 0) return false;
+	}
+	return true;
 }
 static void npdisp_deselectGdiObject(HGDIOBJ object, int objectType, HGDIOBJ replacement)
 {
@@ -1152,33 +1302,23 @@ static void npdisp_deselectGdiObject(HGDIOBJ object, int objectType, HGDIOBJ rep
 		if (npdispwin.hdcCache[i] && GetCurrentObject(npdispwin.hdcCache[i], objectType) == object) SelectObject(npdispwin.hdcCache[i], replacement);
 	}
 }
-static UINT32 npdisp_func_RealizeObject_DeletePen(UINT32 lpInObjAddr)
+static void npdisp_releasePenKey(UINT32 key)
 {
-	if (lpInObjAddr) {
-		// 指定されたキーのペンを削除
-		NPDISP_PEN pen = { {NPDISP_PEN_STYLE_SOLID, {1, 0}, 0} };
-		npdisp_readMemory(&pen, lpInObjAddr, sizeof(NPDISP_PEN));
-		if (pen.key != 0) {
-			auto it = npdispwin.pens.find(pen.key);
-			if (it != npdispwin.pens.end() && it->second.refCount != UINT_MAX) {
-				if (it->second.refCount > 0) it->second.refCount--;
-				if (it->second.refCount == 0) {
-					HPEN handle = it->second.pen;
-					npdispwin.pens.erase(it);
-					if (handle) {
-						npdisp_deselectGdiObject(handle, OBJ_PEN, GetStockObject(NULL_PEN));
-						DeleteObject(handle);
-					}
-				}
+	if (!key) return;
+	auto it = npdispwin.pens.find(key);
+	if (it == npdispwin.pens.end() || it->second.refCount == UINT_MAX) return;
+	if (it->second.refCount > 0) it->second.refCount--;
+	if (it->second.refCount == 0) {
+		HPEN handle = it->second.pen;
+		if (handle) {
+			npdisp_deselectGdiObject(handle, OBJ_PEN, GetStockObject(NULL_PEN));
+			if (!DeleteObject(handle)) {
+				npdisp_gdi_log("NPGDI HOST_DELETE_FAILED PEN key=%u handle=%p", key, (void*)handle);
+				return;
 			}
 		}
-		//memset(&pen, 0, sizeof(NPDISP_PEN));
-		//npdisp_writeMemory(&pen, lpOutObjAddr, sizeof(NPDISP_PEN));
+		npdispwin.pens.erase(it);
 	}
-	TRACEOUT(("RealizeObject Release OBJ_PEN"));
-
-	// サイズを返す
-	return sizeof(NPDISP_PEN);
 }
 static void npdisp_releaseBrushKey(UINT32 key)
 {
@@ -1190,83 +1330,153 @@ static void npdisp_releaseBrushKey(UINT32 key)
 	if (it->second.refCount > 0) it->second.refCount--;
 	if (it->second.refCount == 0) {
 		HBRUSH handle = it->second.brs;
-		npdispwin.brushes.erase(it);
 		if (handle) {
 			npdisp_deselectGdiObject(handle, OBJ_BRUSH, GetStockObject(NULL_BRUSH));
-			DeleteObject(handle);
+			if (!DeleteObject(handle)) {
+				npdisp_gdi_log("NPGDI HOST_DELETE_FAILED BRUSH key=%u handle=%p", key, (void*)handle);
+				return; // 削除に失敗したハンドルの管理情報を残す
+			}
+		}
+		npdispwin.brushes.erase(it);
+	}
+}
+
+// ページフォールト後の再実行で参照数を二重に変更しないよう、応答完了まで保留する
+struct NPDISP_GDI_REALIZE_PENDING {
+	UINT32 key;
+	bool create;
+	bool newObject;
+	NPDISP_HOSTBRUSH hostbrush;
+	NPDISP_HOSTPEN hostpen;
+	bool isPen;
+#if NPDISP_GDI_DIAGNOSTICS
+	const char* failure;
+#endif
+};
+
+#if NPDISP_GDI_DIAGNOSTICS
+#define NPDISP_GDI_DIAG_FAILURE(pending, reason) ((pending)->failure = (reason))
+#else
+#define NPDISP_GDI_DIAG_FAILURE(pending, reason) ((void)0)
+#endif
+
+static void npdisp_finishGdiRealize(NPDISP_GDI_REALIZE_PENDING* pending, bool success)
+{
+	if (pending->isPen) {
+		if (!success) {
+			if (pending->newObject && pending->hostpen.pen && !DeleteObject(pending->hostpen.pen))
+				npdisp_gdi_log("NPGDI TEMP_DELETE_FAILED PEN");
+			return;
+		}
+		if (!pending->key) return;
+		if (pending->create) {
+			if (pending->newObject) {
+				npdispwin.pens[pending->key] = pending->hostpen;
+				npdispwin.pensIdx = pending->key + 1;
+				if (!npdispwin.pensIdx) npdispwin.pensIdx = 1;
+			}
+			else {
+				auto it = npdispwin.pens.find(pending->key);
+				if (it != npdispwin.pens.end() && it->second.refCount < UINT_MAX) it->second.refCount++;
+			}
+		}
+		else npdisp_releasePenKey(pending->key);
+		return;
+	}
+	if (!success) {
+		if (pending->newObject && pending->hostbrush.brs && !DeleteObject(pending->hostbrush.brs)) {
+			npdisp_gdi_log("NPGDI TEMP_DELETE_FAILED BRUSH");
+		}
+		return;
+	}
+	if (!pending->key) return;
+	if (pending->create) {
+		if (pending->newObject) {
+			npdispwin.brushes[pending->key] = pending->hostbrush;
+			npdispwin.brushesIdx = pending->key + 1;
+			if (npdispwin.brushesIdx == 0) npdispwin.brushesIdx = 1;
+		}
+		else {
+			auto it = npdispwin.brushes.find(pending->key);
+			if (it != npdispwin.brushes.end() && it->second.refCount < UINT_MAX) it->second.refCount++;
 		}
 	}
-}
-
-static void npdisp_brush_gc_forget(UINT32 lpOutObjAddr)
-{
-	if (lpOutObjAddr) npdisp_brush_gc_entries.erase(lpOutObjAddr);
-}
-
-static bool npdisp_brush_gc_track(UINT32 lpOutObjAddr, UINT32 key)
-{
-	if (!lpOutObjAddr || !key) return false;
-
-	auto it = npdisp_brush_gc_entries.find(lpOutObjAddr);
-	if (it == npdisp_brush_gc_entries.end()) {
-		npdisp_brush_gc_entries[lpOutObjAddr] = key;
-		return false;
+	else {
+		npdisp_releaseBrushKey(pending->key);
 	}
+}
 
-	// 破棄せずに出力バッファを使い回しされたので、前のブラシは強制削除
-	npdisp_releaseBrushKey(it->second);
-	it->second = key;
+#if NPDISP_GDI_DIAGNOSTICS
+// 診断はゲストメモリを追加で読まず、実際に確定した参照数だけを記録する。
+static bool npdisp_gdi_diag_ref(bool pen, UINT32 key, UINT32* ref)
+{
+	*ref = 0;
+	if (pen) {
+		auto it = npdispwin.pens.find(key);
+		if (it == npdispwin.pens.end()) return false;
+		*ref = it->second.refCount;
+	}
+	else {
+		auto it = npdispwin.brushes.find(key);
+		if (it == npdispwin.brushes.end()) return false;
+		*ref = it->second.refCount;
+	}
 	return true;
 }
 
-static bool npdisp_brush_gc_collect(void)
+static void npdisp_finishGdiRealizeWithDiagnostics(NPDISP_GDI_REALIZE_PENDING* pending, SINT16 style, UINT32 dev, UINT32 in, UINT32 out, UINT32 xform, UINT32 result, bool success, bool fast)
 {
-	bool released = false;
-
-	for (auto it = npdisp_brush_gc_entries.begin(); it != npdisp_brush_gc_entries.end(); ) {
-		if (npdispwin.brushes.find(it->second) == npdispwin.brushes.end()) {
-			auto eraseIt = it;
-			++it;
-			npdisp_brush_gc_entries.erase(eraseIt);
-			continue;
+	const bool pen = style == 1 || style == -1;
+	if (!pen && style != 2 && style != -2) return;
+	const char* kind = pen ? "PEN" : "BRUSH";
+	const char* op = style < 0 ? "DELETE" : !out ? "SIZE" : !pending->key ? "CREATE" : pending->newObject ? "NEW" : "REUSE";
+	UINT32 before = 0, after = 0;
+	const bool had = npdisp_gdi_diag_ref(pen, pending->key, &before);
+	npdisp_finishGdiRealize(pending, success);
+	const bool has = npdisp_gdi_diag_ref(pen, pending->key, &after);
+	const UINT32 seq = ++npdisp_gdi_diag_seq;
+	// CS:EIPはI/O発行位置（GDIの直接の呼出元とは限らない）。
+	npdisp_gdi_log("NPGDI EVENT seq=%u %s %s ok=%d pf=%d path=%s csip=%04X:%08X dev=%08X in=%08X out=%08X origin=%d,%d key=%u had=%d ref0=%u has=%d ref1=%u ret=%08X brushes=%u pens=%u", seq, kind, op, (int)success, npdisp.longjmpnum, fast ? "FAST" : "NORMAL", (UINT32)CPU_CS, (UINT32)CPU_EIP, dev, in, out, (int)(SINT16)xform, (int)(SINT16)(xform >> 16), pending->key, (int)had, before, (int)has, after, result, (UINT32)npdispwin.brushes.size(), (UINT32)npdispwin.pens.size());
+	if (!success) npdisp_gdi_log("NPGDI ABORT seq=%u reason=%s", seq, pending->failure ? pending->failure : npdisp.longjmpnum ? "PAGE_FAULT_OR_EXCEPTION" : result ? "RESPONSE_WRITE" : "REALIZE_FAILED");
+	if (success && style < 0 && (!pending->key || !had)) npdisp_gdi_log("NPGDI DELETE_MISSING seq=%u %s key=%u addr=%08X", seq, kind, pending->key, in);
+	if (success && style > 0 && out && has) {
+		if (pen) {
+			const NPDISP_HOSTPEN& p = npdispwin.pens.find(pending->key)->second;
+			npdisp_gdi_log("NPGDI DATA seq=%u PEN key=%u style=%d color=%08X width=%d actual=%08X", seq, pending->key, (int)p.lpen.opnStyle, (UINT32)p.lpen.lopnColor, (int)p.lpen.lopnWidth.x, p.actualColor);
 		}
-		if (npdisp_memory_isValidFarPointer(it->first, sizeof(NPDISP_BRUSH))) {
-			++it;
-			continue;
+		else {
+			const NPDISP_HOSTBRUSH& b = npdispwin.brushes.find(pending->key)->second;
+			npdisp_gdi_log("NPGDI DATA seq=%u BRUSH key=%u style=%d color=%08X hatch=%u bk=%08X bpp=%u hash=%08X actual=%08X", seq, pending->key, (int)b.lbrush.lbStyle, (UINT32)b.lbrush.lbColor, (UINT32)b.lbrush.lbHatch, (UINT32)b.lbrush.lbBkColor, (UINT32)b.pattern.biHeader.biBitCount, npdisp_gdi_diag_patternHash(&b.pattern), b.actualColor);
 		}
-
-		npdisp_releaseBrushKey(it->second);
-		released = true;
-
-		auto eraseIt = it;
-		++it;
-		npdisp_brush_gc_entries.erase(eraseIt);
 	}
-	return released;
+	if (success && (style < 0 || out)) ++npdisp_gdi_diag_commits;
+	if (npdisp_gdi_diag_dump_requested || (success && (style < 0 || out) && npdisp_gdi_diag_commits % 1024 == 0)) {
+		npdisp_gdi_diag_dump_requested = 0;
+		npdisp_gdi_diag_dump("CHECKPOINT");
+	}
+}
+#endif
+
+static UINT32 npdisp_func_RealizeObject_DeletePen(UINT32 lpInObjAddr, NPDISP_GDI_REALIZE_PENDING* pending)
+{
+	pending->isPen = true;
+	if (lpInObjAddr) {
+		NPDISP_PEN pen = { 0 };
+		if (!npdisp_readMemory(&pen, lpInObjAddr, sizeof(pen))) { NPDISP_GDI_DIAG_FAILURE(pending, "READ_PEN"); return 0; }
+		pending->key = pen.key;
+	}
+	return sizeof(NPDISP_PEN);
 }
 
-static UINT32 npdisp_func_RealizeObject_DeleteBrush(UINT32 lpInObjAddr)
+static UINT32 npdisp_func_RealizeObject_DeleteBrush(UINT32 lpInObjAddr, NPDISP_GDI_REALIZE_PENDING* pending)
 {
 	if (lpInObjAddr) {
-		// 指定されたキーのブラシを削除
-		UINT32 trackedKey = 0;
-		auto gcIt = npdisp_brush_gc_entries.find(lpInObjAddr);
-		if (gcIt != npdisp_brush_gc_entries.end()) trackedKey = gcIt->second;
-
-		NPDISP_BRUSH brush = { {NPDISP_BRUSH_STYLE_SOLID, 15, NPDISP_BRUSH_HATCH_HORIZONTAL, 15} };
-		npdisp_readMemory(&brush, lpInObjAddr, sizeof(NPDISP_BRUSH));
-		UINT32 key = brush.key ? brush.key : trackedKey;
-		if (!trackedKey || trackedKey == key) npdisp_brush_gc_forget(lpInObjAddr);
-		npdisp_releaseBrushKey(key);
-		//memset(&brush, 0, sizeof(NPDISP_BRUSH));
-		//npdisp_writeMemory(&brush, lpOutObjAddr, sizeof(NPDISP_BRUSH));
+		NPDISP_BRUSH brush = { 0 };
+		if (!npdisp_readMemory(&brush, lpInObjAddr, sizeof(NPDISP_BRUSH))) { NPDISP_GDI_DIAG_FAILURE(pending, "READ_BRUSH"); return 0; }
+		pending->key = brush.key;
 	}
 	TRACEOUT(("RealizeObject Release OBJ_BRUSH"));
 
-	npdisp_brush_gc_collect();
-	npdisp_bitmap_gc_collect();
-
-	// サイズを返す
 	return sizeof(NPDISP_BRUSH);
 }
 static void npdisp_freeHostBitmapStorage(NPDISP_HOSTBITMAP* hostbmp)
@@ -1276,47 +1486,12 @@ static void npdisp_freeHostBitmapStorage(NPDISP_HOSTBITMAP* hostbmp)
 	npdisp_FreeBitmap(&hostbmp->bmphdc, true);
 }
 
-static void npdisp_bitmap_gc_collect(void)
-{
-	for (auto it = npdisp_bitmap_gc_entries.begin(); it != npdisp_bitmap_gc_entries.end(); ) {
-		const UINT32 key = it->first;
-		auto bmpIt = npdispwin.bitmaps.find(key);
-
-		if (bmpIt == npdispwin.bitmaps.end()) {
-			auto eraseIt = it;
-			++it;
-			npdisp_bitmap_gc_entries.erase(eraseIt);
-			continue;
-		}
-		if (npdisp_memory_isValidFarPointer(it->second, sizeof(NPDISP_PBITMAP_EXT))) {
-			++it;
-			continue;
-		}
-
-		NPDISP_HOSTBITMAP hostbmp = bmpIt->second;
-		npdispwin.bitmaps.erase(bmpIt);
-		npdisp_freeHostBitmapStorage(&hostbmp);
-
-		if (key + 1 == npdispwin.bitmapsIdx) {
-			npdispwin.bitmapsIdx--;
-			while (npdispwin.bitmapsIdx > 1 &&
-				npdispwin.bitmaps.find(npdispwin.bitmapsIdx - 1) == npdispwin.bitmaps.end()) {
-				npdispwin.bitmapsIdx--;
-			}
-		}
-
-		auto eraseIt = it;
-		++it;
-		npdisp_bitmap_gc_entries.erase(eraseIt);
-	}
-}
-
 static UINT32 npdisp_func_RealizeObject_DeleteBitmap(UINT32 lpInObjAddr)
 {
 	UINT32 objectSize = sizeof(NPDISP_PBITMAP_EXT);
 	if (lpInObjAddr) {
 		NPDISP_PBITMAP_EXT ddbmp = { 0 };
-		npdisp_readPBitmap(&ddbmp, lpInObjAddr, false);
+		if (!npdisp_readPBitmap(&ddbmp, lpInObjAddr, false)) return 0;
 		if (npdisp_isSpecialDDB(&ddbmp)) {
 			const int ddbWidth = ddbmp.bmWidth;
 			const int ddbHeight = (ddbmp.bmHeight >= 0) ? ddbmp.bmHeight : -ddbmp.bmHeight;
@@ -1324,7 +1499,6 @@ static UINT32 npdisp_func_RealizeObject_DeleteBitmap(UINT32 lpInObjAddr)
 			objectSize += ddbSize;
 		}
 		if (ddbmp.bmType == NPDISP_DEVTYPE_DDB && ddbmp.ddbmpKey) {
-			npdisp_bitmap_gc_forget(ddbmp.ddbmpKey);
 			auto it = npdispwin.bitmaps.find(ddbmp.ddbmpKey);
 			if (it != npdispwin.bitmaps.end()) {
 				NPDISP_HOSTBITMAP value = it->second;
@@ -1342,8 +1516,6 @@ static UINT32 npdisp_func_RealizeObject_DeleteBitmap(UINT32 lpInObjAddr)
 	}
 	TRACEOUT(("RealizeObject Release OBJ_PBITMAP"));
 
-	npdisp_brush_gc_collect();
-	npdisp_bitmap_gc_collect();
 	return objectSize;
 }
 
@@ -1364,43 +1536,34 @@ static void npdisp_createPen(NPDISP_HOSTPEN *lpHostPen)
 		lpHostPen->pen = CreatePen(style, lpHostPen->lpen.lopnWidth.x, lpHostPen->actualColor); // PS_INSIDEFRAMEは二重補正になるので消す
 	}
 }
-static UINT32 npdisp_func_RealizeObject_CreatePen(UINT32 lpInObjAddr, UINT32 lpOutObjAddr)
+static UINT32 npdisp_func_RealizeObject_CreatePen(UINT32 lpInObjAddr, UINT32 lpOutObjAddr, NPDISP_GDI_REALIZE_PENDING* pending)
 {
-	TRACEOUT(("RealizeObject Create OBJ_PEN"));
-	if (lpOutObjAddr) {
-		// 作成
-		NPDISP_PEN pen = { {NPDISP_PEN_STYLE_SOLID, {1, 0}, 0} };
-		NPDISP_HOSTPEN hostpen = { 0 };
-		if (lpInObjAddr) {
-			// 指定した設定で作る
-			npdisp_readMemory(&(pen.lpen), lpInObjAddr, sizeof(NPDISP_LPEN));
+	pending->isPen = true;
+	if (!lpOutObjAddr) return sizeof(NPDISP_PEN);
+	NPDISP_PEN pen = { {NPDISP_PEN_STYLE_SOLID, {1, 0}, 0} };
+	if (lpInObjAddr && !npdisp_readMemory(&pen.lpen, lpInObjAddr, sizeof(NPDISP_LPEN))) { NPDISP_GDI_DIAG_FAILURE(pending, "READ_LPEN"); return 0; }
+	UINT32 key = 0;
+	for (auto it = npdispwin.pens.begin(); it != npdispwin.pens.end(); ++it) {
+		if (npdisp_isSameLogicalPen(&it->second.lpen, &pen.lpen) && (it->second.pen || pen.lpen.opnStyle == PS_NULL)) {
+			key = it->first;
+			break;
 		}
-
-		TRACEOUT((" -> Color %08x", pen.lpen.lopnColor));
-		UINT32 key = 0;
-		for (auto it = npdispwin.pens.begin(); it != npdispwin.pens.end(); ++it) {
-			if (npdisp_isSameLogicalPen(&it->second.lpen, &pen.lpen)) {
-				key = it->first;
-				break;
-			}
-		}
-		if (key) {
-			pen.key = (int)key;
-			if (npdispwin.pens[key].refCount < UINT_MAX) npdispwin.pens[key].refCount++;
-		}
-		else {
-			hostpen.lpen = pen.lpen;
-			npdisp_createPen(&hostpen); // ペン生成
-			hostpen.refCount = 1;
-			pen.key = npdispwin.pensIdx++;
-			if (npdispwin.pensIdx == 0) npdispwin.pensIdx++; // 0は使わないことにする
-			npdispwin.pens[pen.key] = hostpen;
-		}
-
-		// 書き込み
-		npdisp_writeMemory(&pen, lpOutObjAddr, sizeof(NPDISP_PEN));
 	}
-	// サイズを返す
+	if (!key) {
+		NPDISP_HOSTPEN hostpen = { 0 };
+		hostpen.lpen = pen.lpen;
+		npdisp_createPen(&hostpen);
+		if (!hostpen.pen && pen.lpen.opnStyle != PS_NULL) { NPDISP_GDI_DIAG_FAILURE(pending, "HOST_CREATE_PEN"); return 0; }
+		hostpen.refCount = 1;
+		key = npdispwin.pensIdx;
+		while (!key || npdispwin.pens.find(key) != npdispwin.pens.end()) key++;
+		pending->newObject = true;
+		pending->hostpen = hostpen;
+	}
+	pen.key = (int)key;
+	pending->create = true;
+	pending->key = key;
+	if (!npdisp_writeMemoryReplay(&pen, lpOutObjAddr, sizeof(pen))) { NPDISP_GDI_DIAG_FAILURE(pending, "WRITE_PEN"); return 0; }
 	return sizeof(NPDISP_PEN);
 }
 static void npdisp_createBrush(NPDISP_HOSTBRUSH* lpHostBrush) 
@@ -1490,10 +1653,9 @@ static void npdisp_createBrush(NPDISP_HOSTBRUSH* lpHostBrush)
 		lpHostBrush->brs = NULL;
 	}
 }
-static UINT32 npdisp_func_RealizeObject_CreateBrush(UINT32 lpInObjAddr, UINT32 lpOutObjAddr, UINT32 lpTextXFormAddr)
+static UINT32 npdisp_func_RealizeObject_CreateBrush(UINT32 lpInObjAddr, UINT32 lpOutObjAddr, UINT32 lpTextXFormAddr, NPDISP_GDI_REALIZE_PENDING* pending)
 {
 	NPDISP_POINT ptOrigin = { 0 };
-	bool brushGcReleased = npdisp_brush_gc_collect();
 	TRACEOUT(("RealizeObject Create OBJ_BRUSH"));
 	if (lpTextXFormAddr) {
 		ptOrigin.x = ((SINT16)(lpTextXFormAddr & 0xffff)) % 8;
@@ -1508,13 +1670,14 @@ static UINT32 npdisp_func_RealizeObject_CreateBrush(UINT32 lpInObjAddr, UINT32 l
 		bool patternComparable = false;
 		if (lpInObjAddr) {
 			// 指定した設定で作る
-			npdisp_readMemory(&(brush.lbrush), lpInObjAddr, sizeof(NPDISP_LBRUSH));
+			if (!npdisp_readMemory(&(brush.lbrush), lpInObjAddr, sizeof(NPDISP_LBRUSH))) { NPDISP_GDI_DIAG_FAILURE(pending, "READ_LBRUSH"); return 0; }
 		}
 
 		UINT32 key = 0;
 		if (brush.lbrush.lbStyle != NPDISP_BRUSH_STYLE_PATTERN) {
 			for (auto it = npdispwin.brushes.begin(); it != npdispwin.brushes.end(); ++it) {
-				if (npdisp_isSameLogicalBrush(&it->second.lbrush, &brush.lbrush)) {
+				if (npdisp_isSameLogicalBrush(&it->second.lbrush, &brush.lbrush) &&
+					(it->second.brs || brush.lbrush.lbStyle == NPDISP_BRUSH_STYLE_HOLLOW)) {
 					key = it->first;
 					break;
 				}
@@ -1522,7 +1685,6 @@ static UINT32 npdisp_func_RealizeObject_CreateBrush(UINT32 lpInObjAddr, UINT32 l
 		}
 		if (key) {
 			brush.key = (int)key;
-			if (npdispwin.brushes[key].refCount < UINT_MAX) npdispwin.brushes[key].refCount++;
 			TRACEOUT((" -> Style:%d, Color:%08x", brush.lbrush.lbStyle, brush.lbrush.lbColor));
 		}
 		else {
@@ -1539,24 +1701,25 @@ static UINT32 npdisp_func_RealizeObject_CreateBrush(UINT32 lpInObjAddr, UINT32 l
 							if (hPatBmp) {
 								HDC hdcPat = npdispwin.hdcCache[1];
 								HGDIOBJ hOldBmp = SelectObject(hdcPat, hPatBmp);
+								bool copied = hOldBmp && hOldBmp != HGDI_ERROR;
 								if (ptOrigin.x == 0 && ptOrigin.y == 0) {
-									BitBlt(hdcPat, 0, 0, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY);
+									if (copied && !BitBlt(hdcPat, 0, 0, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY)) copied = false;
 								}
 								else {
-									BitBlt(hdcPat, ptOrigin.x - 8, ptOrigin.y - 8, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY);
-									BitBlt(hdcPat, ptOrigin.x, ptOrigin.y - 8, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY);
-									BitBlt(hdcPat, ptOrigin.x - 8, ptOrigin.y, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY);
-									BitBlt(hdcPat, ptOrigin.x, ptOrigin.y, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY);
+									if (copied && !BitBlt(hdcPat, ptOrigin.x - 8, ptOrigin.y - 8, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY)) copied = false;
+									if (copied && !BitBlt(hdcPat, ptOrigin.x, ptOrigin.y - 8, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY)) copied = false;
+									if (copied && !BitBlt(hdcPat, ptOrigin.x - 8, ptOrigin.y, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY)) copied = false;
+									if (copied && !BitBlt(hdcPat, ptOrigin.x, ptOrigin.y, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY)) copied = false;
 								}
-								hostbrush.brs = CreatePatternBrush(hPatBmp); // 取得のついでに生成までやる　npdisp_createBrushはnop
+								if (copied) hostbrush.brs = CreatePatternBrush(hPatBmp); // 取得のついでに生成までやる　npdisp_createBrushはnop
 								hostbrush.pattern.biHeader.biSize = sizeof(BITMAPINFOHEADER);
 								hostbrush.pattern.biHeader.biWidth = 8;
 								hostbrush.pattern.biHeader.biHeight = -8;
 								hostbrush.pattern.biHeader.biPlanes = 1;
 								hostbrush.pattern.biHeader.biBitCount = 1;
 								hostbrush.pattern.biHeader.biCompression = BI_RGB;
+								if (hOldBmp && hOldBmp != HGDI_ERROR) SelectObject(hdcPat, hOldBmp);
 								if (GetDIBits(hdcPat, hPatBmp, 0, 8, hostbrush.pattern.bmBits, (BITMAPINFO*)(&hostbrush.pattern.biHeader), DIB_RGB_COLORS) == 8 && hostbrush.brs) patternComparable = true;
-								SelectObject(hdcPat, hOldBmp);
 								DeleteObject(hPatBmp);
 							}
 						}
@@ -1580,63 +1743,70 @@ static UINT32 npdisp_func_RealizeObject_CreateBrush(UINT32 lpInObjAddr, UINT32 l
 							HBITMAP hPatBmp = CreateDIBSection(hdcPat, (BITMAPINFO*)(&hostbrush.pattern.biHeader), DIB_RGB_COLORS, &pBits, NULL, 0);
 							if (hPatBmp) {
 								HGDIOBJ hOldBmp = SelectObject(hdcPat, hPatBmp);
+								bool copied = hOldBmp && hOldBmp != HGDI_ERROR;
 								if (ptOrigin.x == 0 && ptOrigin.y == 0) {
-									BitBlt(hdcPat, 0, 0, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY);
+									if (copied && !BitBlt(hdcPat, 0, 0, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY)) copied = false;
 								}
 								else {
-									BitBlt(hdcPat, ptOrigin.x - 8, ptOrigin.y - 8, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY);
-									BitBlt(hdcPat, ptOrigin.x, ptOrigin.y - 8, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY);
-									BitBlt(hdcPat, ptOrigin.x - 8, ptOrigin.y, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY);
-									BitBlt(hdcPat, ptOrigin.x, ptOrigin.y, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY);
+									if (copied && !BitBlt(hdcPat, ptOrigin.x - 8, ptOrigin.y - 8, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY)) copied = false;
+									if (copied && !BitBlt(hdcPat, ptOrigin.x, ptOrigin.y - 8, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY)) copied = false;
+									if (copied && !BitBlt(hdcPat, ptOrigin.x - 8, ptOrigin.y, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY)) copied = false;
+									if (copied && !BitBlt(hdcPat, ptOrigin.x, ptOrigin.y, 8, 8, patternBmphdc.hdc, 0, 0, SRCCOPY)) copied = false;
 								}
-								hostbrush.brs = CreatePatternBrush(hPatBmp); // 取得のついでに生成までやる　npdisp_createBrushはnop
+								if (copied) hostbrush.brs = CreatePatternBrush(hPatBmp); // 取得のついでに生成までやる　npdisp_createBrushはnop
 								const int height = hostbrush.pattern.biHeader.biHeight >= 0 ? hostbrush.pattern.biHeader.biHeight : -hostbrush.pattern.biHeader.biHeight;
 								const int stride = ((hostbrush.pattern.biHeader.biWidth * hostbrush.pattern.biHeader.biBitCount + 31) / 32) * 4;
-								memcpy(hostbrush.pattern.bmBits, pBits, stride * height);
-								if (hostbrush.brs) patternComparable = true;
-								SelectObject(hdcPat, hOldBmp);
+								if (hostbrush.brs && pBits && stride > 0 && height > 0 && (UINT32)(stride * height) <= sizeof(hostbrush.pattern.bmBits)) {
+									GdiFlush();
+									memcpy(hostbrush.pattern.bmBits, pBits, stride * height);
+									patternComparable = true;
+								}
+								if (hOldBmp && hOldBmp != HGDI_ERROR) SelectObject(hdcPat, hOldBmp);
 								DeleteObject(hPatBmp);
 							}
 
 						}
 						npdisp_FreeBitmap(&patternBmphdc);
 					}
-					else {
-						hostbrush.brs = CreateSolidBrush(npdisp_AdjustColorRefForGDI(brush.lbrush.lbColor));
-					}
+				}
+				// 画素の取得やブラシ生成に失敗した場合は登録しない
+				if (!patternComparable || npdisp.longjmpnum) {
+					NPDISP_GDI_DIAG_FAILURE(pending, "PATTERN_CREATE_OR_READ");
+					if (hostbrush.brs && !DeleteObject(hostbrush.brs)) npdisp_gdi_log("NPGDI TEMP_DELETE_FAILED BRUSH");
+					return 0;
 				}
 			}
 			npdisp_createBrush(&hostbrush); // ブラシ生成
+			if (!hostbrush.brs && brush.lbrush.lbStyle != NPDISP_BRUSH_STYLE_HOLLOW) { NPDISP_GDI_DIAG_FAILURE(pending, "HOST_CREATE_BRUSH"); return 0; }
 			// 既存ブラシとパターンが同じなら使い回す
 			if (brush.lbrush.lbStyle == NPDISP_BRUSH_STYLE_PATTERN && patternComparable) {
 				for (auto it = npdispwin.brushes.begin(); it != npdispwin.brushes.end(); ++it) {
-					if (it->second.lbrush.lbStyle == NPDISP_BRUSH_STYLE_PATTERN && npdisp_isSamePatternBrush(&it->second.pattern, &hostbrush.pattern)) {
+					if (it->second.brs && it->second.lbrush.lbStyle == NPDISP_BRUSH_STYLE_PATTERN && npdisp_isSamePatternBrush(&it->second.pattern, &hostbrush.pattern)) {
 						key = it->first;
 						break;
 					}
 				}
 			}
 			if (key) {
-				if (hostbrush.brs) DeleteObject(hostbrush.brs);
+				if (hostbrush.brs && !DeleteObject(hostbrush.brs)) npdisp_gdi_log("NPGDI TEMP_DELETE_FAILED BRUSH");
 				brush.key = (int)key;
-				if (npdispwin.brushes[key].refCount < UINT_MAX) npdispwin.brushes[key].refCount++;
 			}
 			else {
 				hostbrush.refCount = 1;
-				brush.key = npdispwin.brushesIdx;
-				npdispwin.brushesIdx++;
-				if (npdispwin.brushesIdx == 0) npdispwin.brushesIdx++;
-				npdispwin.brushes[brush.key] = hostbrush;
+				UINT32 newKey = npdispwin.brushesIdx;
+				while (!newKey || npdispwin.brushes.find(newKey) != npdispwin.brushes.end()) newKey++;
+				brush.key = (int)newKey;
+				pending->newObject = true;
+				pending->hostbrush = hostbrush;
 			}
 		}
-		// 書き込み
-		npdisp_writeMemory(&brush, lpOutObjAddr, sizeof(NPDISP_BRUSH));
-		if (npdisp_brush_gc_track(lpOutObjAddr, brush.key)) brushGcReleased = true;
-		if (brushGcReleased) npdisp_bitmap_gc_collect();
+		// ゲストへの出力と応答の書き込みが完了してから登録・参照数更新を行う
+		pending->create = true;
+		pending->key = brush.key;
+		if (!npdisp_writeMemoryReplay(&brush, lpOutObjAddr, sizeof(NPDISP_BRUSH))) { NPDISP_GDI_DIAG_FAILURE(pending, "WRITE_BRUSH"); return 0; }
 		// 色に応じて返す？
 		return brush.lbrush.lbStyle == NPDISP_BRUSH_STYLE_SOLID ? 0x8002 : 0x8000;
 	}
-	if (brushGcReleased) npdisp_bitmap_gc_collect();
 	// サイズを返す
 	return sizeof(NPDISP_BRUSH);
 }
@@ -1648,7 +1818,7 @@ static UINT32 npdisp_func_RealizeObject_CreateBitmap(UINT32 lpInObjAddr, UINT32 
 	UINT32 objectSize = sizeof(NPDISP_PBITMAP_EXT);
 	if (lpInObjAddr) {
 		// 指定した設定で作る
-		npdisp_readMemory(&ddbmp, lpInObjAddr, sizeof(NPDISP_PBITMAP));
+		if (!npdisp_readMemory(&ddbmp, lpInObjAddr, sizeof(NPDISP_PBITMAP))) return 0;
 		isSpecialDDB = npdisp.isWin9x && (ddbmp.bmPlanes == 1 && ddbmp.bmBitsPixel == 8 && ddbmp.bmWidth == 8 && (ddbmp.bmHeight == 8 || ddbmp.bmHeight == -8) && ddbmp.bmWidthBytes == 8);
 		if (isSpecialDDB) {
 			const int ddbWidth = ddbmp.bmWidth;
@@ -1669,9 +1839,8 @@ static UINT32 npdisp_func_RealizeObject_CreateBitmap(UINT32 lpInObjAddr, UINT32 
 	NPDISP_HOSTBITMAP hostbmp = { 0 };
 	UINT32 reuseKey = 0;
 	NPDISP_PBITMAP_EXT oldDdbmp = { 0 };
-	npdisp_brush_gc_collect();
-	npdisp_bitmap_gc_collect();
 	if (npdisp_readPBitmap(&oldDdbmp, lpOutObjAddr, false) && oldDdbmp.bmType == NPDISP_DEVTYPE_DDB && oldDdbmp.ddbmpKey && npdispwin.bitmaps.find(oldDdbmp.ddbmpKey) != npdispwin.bitmaps.end()) reuseKey = oldDdbmp.ddbmpKey;
+	if (npdisp.longjmpnum) return 0;
 
 	// WORKAROUND: Win3.1ファイル選択ダイアログ特例　bmBitsAddrが0かつ異常なbppやplanesが指定されたとき、デバイスと同じbppで作成する
 	// もしかすると、bmBitsAddrが0という条件だけでよい？
@@ -1682,8 +1851,12 @@ static UINT32 npdisp_func_RealizeObject_CreateBitmap(UINT32 lpInObjAddr, UINT32 
 		  ddbmp.bmBitsPixel != 16 &&
 		  ddbmp.bmBitsPixel != 24 &&
 		  ddbmp.bmBitsPixel != 32) || ddbmp.bmPlanes != 1) && ddbmp.bmBitsAddr == 0) {
+		const int height = ddbmp.bmHeight < 0 ? -ddbmp.bmHeight : ddbmp.bmHeight;
+		const int stride = ((ddbmp.bmWidth * npdisp.bpp + 15) / 16) * 2;
 		ddbmp.bmBitsPixel = npdisp.bpp;
 		ddbmp.bmPlanes = 1;
+		ddbmp.bmWidthBytes = stride;
+		ddbmp.bmWidthPlanes = stride * height;
 	}
 
 	if (ddbmp.bmType != NPDISP_DEVTYPE_DDB) {
@@ -1753,27 +1926,27 @@ static UINT32 npdisp_func_RealizeObject_CreateBitmap(UINT32 lpInObjAddr, UINT32 
 			else {
 				npdisp_writePBitmap(&ddbmp, lpOutObjAddr);
 			}
-			npdisp_bitmap_gc_track(ddbmp.ddbmpKey, lpOutObjAddr);
 		}
 	}
 	return objectSize;
 }
 
-static UINT32 npdisp_func_RealizeObject(UINT32 lpDestDevAddr, UINT16 wStyle, UINT32 lpInObjAddr, UINT32 lpOutObjAddr, UINT32 lpTextXFormAddr)
+static UINT32 npdisp_func_RealizeObject(UINT32 lpDestDevAddr, UINT16 wStyle, UINT32 lpInObjAddr, UINT32 lpOutObjAddr, UINT32 lpTextXFormAddr, NPDISP_GDI_REALIZE_PENDING* pending)
 {
 	UINT32 retValue = 0;
+	if (npdisp.longjmpnum) return 0;
 	if ((SINT16)wStyle < 0) {
 		// 削除
 		retValue = 1; // 常に成功したことにする
 		switch (-((SINT16)wStyle)) {
 		case 1: // OBJ_PEN
 		{
-			retValue = npdisp_func_RealizeObject_DeletePen(lpInObjAddr);
+			retValue = npdisp_func_RealizeObject_DeletePen(lpInObjAddr, pending);
 			break;
 		}
 		case 2: // OBJ_BRUSH
 		{
-			retValue = npdisp_func_RealizeObject_DeleteBrush(lpInObjAddr);
+			retValue = npdisp_func_RealizeObject_DeleteBrush(lpInObjAddr, pending);
 			break;
 		}
 		case 3: // OBJ_FONT
@@ -1799,12 +1972,12 @@ static UINT32 npdisp_func_RealizeObject(UINT32 lpDestDevAddr, UINT16 wStyle, UIN
 		switch (wStyle) {
 		case 1: // OBJ_PEN
 		{
-			retValue = npdisp_func_RealizeObject_CreatePen(lpInObjAddr, lpOutObjAddr);
+			retValue = npdisp_func_RealizeObject_CreatePen(lpInObjAddr, lpOutObjAddr, pending);
 			break;
 		}
 		case 2: // OBJ_BRUSH
 		{
-			retValue = npdisp_func_RealizeObject_CreateBrush(lpInObjAddr, lpOutObjAddr, lpTextXFormAddr);
+			retValue = npdisp_func_RealizeObject_CreateBrush(lpInObjAddr, lpOutObjAddr, lpTextXFormAddr, pending);
 			break;
 		}
 		case 3: // OBJ_FONT
@@ -2285,7 +2458,7 @@ static UINT16 npdisp_func_DeviceBitmapBits(UINT32 lpBitmapAddr, UINT16 fGet, UIN
 		if (npdisp_readPBitmap(&tgtPBmp, lpBitmapAddr)) {
 			tgtPBmp.ddbmpKey = npdisp_getBitmapKey(lpBitmapAddr);
 			BITMAPINFOHEADER biHeader = { 0 };
-			npdisp_readMemory(&biHeader, lpBitmapInfoAddr, sizeof(BITMAPINFOHEADER));
+			if (!npdisp_readMemory(&biHeader, lpBitmapInfoAddr, sizeof(BITMAPINFOHEADER))) return retValue;
 			if (biHeader.biPlanes == 1 && (biHeader.biBitCount == 1 || biHeader.biBitCount == 4 || biHeader.biBitCount == 8 || biHeader.biBitCount == 15 || biHeader.biBitCount == 16 || biHeader.biBitCount == 24 || biHeader.biBitCount == 32) && biHeader.biHeight > iStart) { // XXX: biHeader.biHeightがマイナスはあり得るか？？　要確認
 				NPDISP_WINDOWS_BMPHDC tgtbmphdc = { 0 };
 				int stride = ((biHeader.biWidth * biHeader.biBitCount + 31) / 32) * 4;
@@ -2295,20 +2468,22 @@ static UINT16 npdisp_func_DeviceBitmapBits(UINT32 lpBitmapAddr, UINT16 fGet, UIN
 				int lpbiReadLen = 0;
 				int lpbiWriteLen = 0;
 				if (biHeader.biBitCount <= 8) {
-					lpbiLen = sizeof(BITMAPINFOHEADER) + sizeof(RGBQUAD) * (1 << biHeader.biBitCount);
+					int maxColors = 1 << biHeader.biBitCount;
+					int colorCount = biHeader.biClrUsed && biHeader.biClrUsed < (UINT32)maxColors ? (int)biHeader.biClrUsed : maxColors;
+					lpbiLen = sizeof(BITMAPINFOHEADER) + sizeof(RGBQUAD) * maxColors;
 					if (npdisp.usePalette) {
 						if (!lpTranslateAddr) {
-							lpbiReadLen = sizeof(BITMAPINFOHEADER) + sizeof(UINT16) * (1 << biHeader.biBitCount);
+							lpbiReadLen = sizeof(BITMAPINFOHEADER) + sizeof(UINT16) * colorCount;
 							lpbiWriteLen = lpbiReadLen;
 						}
 						else {
-							lpbiReadLen = sizeof(BITMAPINFOHEADER) + sizeof(RGBQUAD) * (1 << biHeader.biBitCount);
-							lpbiWriteLen = lpbiLen;
+							lpbiReadLen = sizeof(BITMAPINFOHEADER) + sizeof(RGBQUAD) * colorCount;
+							lpbiWriteLen = lpbiReadLen;
 						}
 					}
 					else {
-						lpbiReadLen = lpbiLen;
-						lpbiWriteLen = lpbiLen;
+						lpbiReadLen = sizeof(BITMAPINFOHEADER) + sizeof(RGBQUAD) * colorCount;
+						lpbiWriteLen = lpbiReadLen;
 					}
 					if (lpbiLen < lpbiReadLen) {
 						lpbiLen = lpbiReadLen;
@@ -2329,11 +2504,15 @@ static UINT16 npdisp_func_DeviceBitmapBits(UINT32 lpBitmapAddr, UINT16 fGet, UIN
 					if (lpbiLen > lpbiReadLen) {
 						memset((UINT8*)lpbi + lpbiReadLen, 0, lpbiLen - lpbiReadLen);
 					}
-					npdisp_readMemory(lpbi, lpBitmapInfoAddr, lpbiReadLen);
+					if (!npdisp_readMemory(lpbi, lpBitmapInfoAddr, lpbiReadLen)) {
+						free(lpbi);
+						return retValue;
+					}
 					if (lpDIBitsAddr) {
 						bool useRGBBlt = false;
 						UINT16* transTbl = NULL; // transTblはbiBitCountによらずUINT16配列に変換する
-						int colors = (1 << lpbi->bmiHeader.biBitCount);
+						int colors = lpbi->bmiHeader.biBitCount <= 8 ? (1 << lpbi->bmiHeader.biBitCount) : 0;
+						bool translateOk = true;
 						if (lpTranslateAddr && npdisp.bpp <= 8) {
 							if (lpbi->bmiHeader.biBitCount == 8) {
 								if (fGet) {
@@ -2355,7 +2534,7 @@ static UINT16 npdisp_func_DeviceBitmapBits(UINT32 lpBitmapAddr, UINT16 fGet, UIN
 									// 2byte x 256色 で渡される?
 									transTbl = (UINT16*)malloc(colors * sizeof(UINT16));
 									if (transTbl) {
-										npdisp_readMemory(transTbl, lpTranslateAddr, colors * sizeof(UINT16));
+										translateOk = npdisp_readMemory(transTbl, lpTranslateAddr, colors * sizeof(UINT16)) != 0;
 									}
 								}
 							}
@@ -2369,18 +2548,23 @@ static UINT16 npdisp_func_DeviceBitmapBits(UINT32 lpBitmapAddr, UINT16 fGet, UIN
 										// 2byte x 16色 で渡される?
 										transTbl = (UINT16*)malloc(colors * sizeof(UINT16));
 										if (transTbl) {
-											npdisp_readMemory(transTbl, lpTranslateAddr, colors * sizeof(UINT16));
+											translateOk = npdisp_readMemory(transTbl, lpTranslateAddr, colors * sizeof(UINT16)) != 0;
 										}
 									}
 									else if (lpbi->bmiHeader.biBitCount == 1) {
 										// 2byte x 2色 で渡される？
 										transTbl = (UINT16*)malloc(colors * sizeof(UINT16));
 										if (transTbl) {
-											npdisp_readMemory(transTbl, lpTranslateAddr, colors * sizeof(UINT16));
+											translateOk = npdisp_readMemory(transTbl, lpTranslateAddr, colors * sizeof(UINT16)) != 0;
 										}
 									}
 								}
 							}
+						}
+						if (!translateOk || npdisp.longjmpnum) {
+							free(transTbl);
+							free(lpbi);
+							return retValue;
 						}
 						npdisp_PreloadBitmapFromPBITMAP(&tgtPBmp, 0, beginLine, height);
 						if (lpbi->bmiHeader.biCompression == BI_RGB || lpbi->bmiHeader.biCompression == BI_BITFIELDS) {
@@ -2522,7 +2706,7 @@ static UINT16 npdisp_func_DeviceBitmapBits(UINT32 lpBitmapAddr, UINT16 fGet, UIN
 								HGDIOBJ hOldBmp = SelectObject(hdc, hBmp);
 								bool hasError = false;
 								if (!isCompress) {
-									npdisp_readMemory(pBits, lpDIBitsAddr, stride * height);
+									hasError = !npdisp_readMemory(pBits, lpDIBitsAddr, stride * height);
 								}
 								else {
 									UINT32 rleSize = lpbi->bmiHeader.biSizeImage;
@@ -2537,17 +2721,26 @@ static UINT16 npdisp_func_DeviceBitmapBits(UINT32 lpBitmapAddr, UINT16 fGet, UIN
 											bmiHeaderRLE.biHeight = -bmiHeaderRLE.biHeight; // 逆さで出力
 										}
 										if (lpbi->bmiHeader.biSizeImage != 0) {
-											npdisp_readMemory(cdata, lpDIBitsAddr, rleSize);
+											hasError = !npdisp_readMemory(cdata, lpDIBitsAddr, rleSize);
 										}
 										else {
 											// RLE終端が来るまで読む 最大読み取りサイズは無圧縮サイズとする
 											rleSize = npdisp_RLEBMPReadAndCalcSize(lpDIBitsAddr, bmiHeaderRLE.biCompression, cdata, rleSize);
 										}
-										npdisp_DecompressRLEBMP(&bmiHeaderRLE, cdata, rleSize, (UINT8*)pBits, (UINT8*)pBitsValid);
+										if (!hasError && !npdisp.longjmpnum) {
+											npdisp_DecompressRLEBMP(&bmiHeaderRLE, cdata, rleSize, (UINT8*)pBits, (UINT8*)pBitsValid);
+										}
 										free(cdata);
 									}
+									else {
+										hasError = true;
+									}
 								}
-								if (!hasError) {
+								NPDISP_DRAWMODE drawMode = { 0 };
+								if (!hasError && !npdisp.longjmpnum && lpDrawModeAddr) {
+									hasError = !npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(drawMode));
+								}
+								if (!hasError && !npdisp.longjmpnum) {
 									bool palChanged = false;
 									if (npdisp.usePalette) {
 										if (lpbi->bmiHeader.biBitCount > 8 || useRGBBlt) {
@@ -2565,8 +2758,7 @@ static UINT16 npdisp_func_DeviceBitmapBits(UINT32 lpBitmapAddr, UINT16 fGet, UIN
 											}
 										}
 									}
-									NPDISP_DRAWMODE drawMode = { 0 };
-									if (npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(NPDISP_DRAWMODE))) {
+									if (lpDrawModeAddr) {
 										if (hdc != npdispwin.hdc || memcmp(&drawMode, &npdispwin.lastScreenDrawMode, sizeof(NPDISP_DRAWMODE)) != 0) {
 											if (hdc == npdispwin.hdc) npdispwin.lastScreenDrawMode = drawMode;
 											npdisp_AdjustDrawModeColor(&drawMode);
@@ -2584,13 +2776,13 @@ static UINT16 npdisp_func_DeviceBitmapBits(UINT32 lpBitmapAddr, UINT16 fGet, UIN
 										if (!isCompress) {
 											if (lpbi->bmiHeader.biBitCount == 1) {
 												//memset(pBits, 0x0f, stride* height);
-												npdisp_writeMemory(pBits, lpDIBitsAddr, stride * height);
+												if (!npdisp_writeMemory(pBits, lpDIBitsAddr, stride * height)) retValue = 0;
 											}
 											else if (lpbi->bmiHeader.biBitCount == 8) {
-												npdisp_writeMemory(pBits, lpDIBitsAddr, stride * height);
+												if (!npdisp_writeMemory(pBits, lpDIBitsAddr, stride * height)) retValue = 0;
 											}
 											else {
-												npdisp_writeMemory(pBits, lpDIBitsAddr, stride * height);
+												if (!npdisp_writeMemory(pBits, lpDIBitsAddr, stride * height)) retValue = 0;
 											}
 										}
 										else {
@@ -2647,6 +2839,7 @@ static UINT16 npdisp_func_DeviceBitmapBits(UINT32 lpBitmapAddr, UINT16 fGet, UIN
 
 										retValue = height;
 										npdisp_WriteBitmapToPBITMAP(&tgtPBmp, &tgtbmphdc, beginLine, height);
+										if (npdisp.longjmpnum) retValue = 0;
 									}
 
 									if (palChanged) {
@@ -2774,15 +2967,19 @@ static UINT32 npdisp_func_ExtTextOut(UINT32 lpDestDevAddr, SINT16 wDestXOrg, SIN
 			RECT cliprect = { 0 };
 			NPDISP_RECT rectTmp = { 0 };
 			NPDISP_RECT opaquerect = { 0 };
-			if (lpClipRectAddr) npdisp_readMemory(&rectTmp, lpClipRectAddr, sizeof(NPDISP_RECT));
-			if (lpOpaqueRectAddr) npdisp_readMemory(&opaquerect, lpOpaqueRectAddr, sizeof(NPDISP_RECT));
+			bool inputOk = true;
+			if (lpClipRectAddr) inputOk = npdisp_readMemory(&rectTmp, lpClipRectAddr, sizeof(NPDISP_RECT)) != 0;
+			if (inputOk && lpOpaqueRectAddr) inputOk = npdisp_readMemory(&opaquerect, lpOpaqueRectAddr, sizeof(NPDISP_RECT)) != 0;
 			cliprect.top = rectTmp.top;
 			cliprect.left = rectTmp.left;
 			cliprect.bottom = rectTmp.bottom;
 			cliprect.right = rectTmp.right;
 			NPDISP_DRAWMODE drawMode = { 0 };
 			int hasDrawMode = 0;
-			if (lpDrawModeAddr) hasDrawMode = npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(NPDISP_DRAWMODE));
+			if (inputOk && lpDrawModeAddr) {
+				hasDrawMode = npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(NPDISP_DRAWMODE));
+				inputOk = hasDrawMode != 0;
+			}
 			if (hasDrawMode) {
 				npdisp_AdjustDrawModeColor(&drawMode);
 			}
@@ -2791,7 +2988,7 @@ static UINT32 npdisp_func_ExtTextOut(UINT32 lpDestDevAddr, SINT16 wDestXOrg, SIN
 				drawMode.LTextColor = 0x000000;
 			}
 			//HGDIOBJ oldFont = SelectObject(tgtDC, npdispwin.hFont);
-			{
+			if (inputOk && !npdisp.longjmpnum) {
 				// Win3.xの旧FONTINFO描画でのみShift-JISのDBCS補完を行い、Win9xのglyph index描画では使用しない
 				bool hasDBCS = !npdisp.isWin9x && !wordGlyphIndex && (UINT8)fontInfo.dfCharSet == 0x80;
 				SIZE sz = { 0, fontInfo.dfPixHeight };
@@ -2801,13 +2998,14 @@ static UINT32 npdisp_func_ExtTextOut(UINT32 lpDestDevAddr, SINT16 wDestXOrg, SIN
 				UINT32* charOffsets = NULL;
 				if (loopLen > 0) {
 					charWidths = (SINT16*)malloc(loopLen * sizeof(SINT16));
-					if (lpCharWidthsAddr) {
-						npdisp_readMemory(charWidths, lpCharWidthsAddr, sizeof(SINT16) * loopLen);
+					if (charWidths && lpCharWidthsAddr && !npdisp_readMemory(charWidths, lpCharWidthsAddr, sizeof(SINT16) * loopLen)) {
+						free(charWidths);
+						charWidths = NULL;
 					}
 					charRealWidths = (SINT16*)malloc(loopLen * sizeof(SINT16));
 					charOffsets = (UINT32*)malloc(loopLen * sizeof(UINT32));
 				}
-				if (loopLen == 0 || (charOffsets && charRealWidths && charOffsets)) {
+				if (loopLen == 0 || (charWidths && charRealWidths && charOffsets)) {
 					if (npdisp.longjmpnum == 0) {
 						bool is2Byte = false;
 						for (i = 0; i < loopLen; i++) {
@@ -2821,6 +3019,8 @@ static UINT32 npdisp_func_ExtTextOut(UINT32 lpDestDevAddr, SINT16 wDestXOrg, SIN
 								if (charIdx < 0 || fontInfo.dfLastChar < charIdx) charIdx = fontInfo.dfDefaultChar;
 							}
 							int charWidth = 0;
+							charRealWidths[i] = 0;
+							charOffsets[i] = 0;
 							if (lpCharWidthsAddr) {
 								charWidth = charWidths[i];
 								if (npdisp_readMemory(&charInfo, lpFontInfoAddr + sizeof(NPDISP_FONTINFO) + sizeof(NPDISP_FONTCHARINFO3) * charIdx, sizeof(NPDISP_FONTCHARINFO3))) {
@@ -2832,6 +3032,10 @@ static UINT32 npdisp_func_ExtTextOut(UINT32 lpDestDevAddr, SINT16 wDestXOrg, SIN
 											charWidth = charInfo.width;
 										}
 									}
+								}
+								else {
+									inputOk = false;
+									break;
 								}
 							}
 							else {
@@ -2856,6 +3060,10 @@ static UINT32 npdisp_func_ExtTextOut(UINT32 lpDestDevAddr, SINT16 wDestXOrg, SIN
 									charOffsets[i] = charInfo.offset;
 									charRealWidths[i] = charInfo.width;
 								}
+								else if (!skipRender) {
+									inputOk = false;
+									break;
+								}
 							}
 							charWidths[i] = charWidth;
 							if (charWidth > maxCharWidth) maxCharWidth = charWidth;
@@ -2865,8 +3073,8 @@ static UINT32 npdisp_func_ExtTextOut(UINT32 lpDestDevAddr, SINT16 wDestXOrg, SIN
 						}
 						retValue = ((UINT32)sz.cx) | ((UINT32)sz.cy << 16);
 					}
-					if (npdisp.longjmpnum != 0 && sz.cy > npdisp.height) {
-						// ページフォールト or 高さ異常
+					if (!inputOk || npdisp.longjmpnum != 0) {
+						// 読み込み失敗
 					}
 					else if (wCount < 0) {
 						// nothing to do
@@ -2999,6 +3207,7 @@ static UINT32 npdisp_func_ExtTextOut(UINT32 lpDestDevAddr, SINT16 wDestXOrg, SIN
 								memset(pBits, 0x00, stride * sz.cy);
 								int maxCharXLen = (maxCharWidth + 7) / 8;
 								UINT8* srcBuf = (UINT8*)malloc(maxCharXLen * sz.cy);
+								bool glyphReadOk = srcBuf != NULL || maxCharXLen == 0;
 								if (srcBuf) {
 									// てんそう
 									int baseXbyte = 0;
@@ -3021,7 +3230,10 @@ static UINT32 npdisp_func_ExtTextOut(UINT32 lpDestDevAddr, SINT16 wDestXOrg, SIN
 										if (!skipRender) {
 											int y, x;
 											int charXLen = (charRealWidths[i] + 7) / 8;
-											npdisp_readMemoryWith32Offset(srcBuf, fontInfo.dfBitsPointer >> 16, charOffsets[i], charXLen * sz.cy);
+											if (!npdisp_readMemoryWith32Offset(srcBuf, fontInfo.dfBitsPointer >> 16, charOffsets[i], charXLen * sz.cy)) {
+													glyphReadOk = false;
+													break;
+												}
 											for (x = 0; x < charXLen; x++) {
 												int curWidth = charRealWidths[i] - x * 8;
 												if (curWidth > 8) curWidth = 8;
@@ -3048,7 +3260,7 @@ static UINT32 npdisp_func_ExtTextOut(UINT32 lpDestDevAddr, SINT16 wDestXOrg, SIN
 									}
 									free(srcBuf);
 								}
-								if (npdisp.longjmpnum == 0) {
+								if (glyphReadOk && npdisp.longjmpnum == 0) {
 									NPDISP_PBITMAP_EXT dstPBmp;
 									NPDISP_WINDOWS_BMPHDC bmphdc = { 0 };
 									HDC tgtDC = npdispwin.hdc;
@@ -3336,6 +3548,10 @@ static UINT16 npdisp_func_SetDIBitsToDevice(UINT32 lpDestDevAddr, SINT16 X, SINT
 		}
 	}
 	UINT16 retValue = 0;
+	if (npdisp.longjmpnum) {
+		free(transTbl);
+		return retValue;
+	}
 	if (lpDestDevAddr) {
 		if (npdisp_readMemory(&dstDevType, lpDestDevAddr, 2)) {
 			BITMAPINFOHEADER biHeader = { 0 };
@@ -3345,12 +3561,14 @@ static UINT16 npdisp_func_SetDIBitsToDevice(UINT32 lpDestDevAddr, SINT16 X, SINT
 				int lpbiLen = 0;
 				int lpbiReadLen = 0;
 				if (biHeader.biBitCount <= 8) {
-					lpbiLen = sizeof(BITMAPINFOHEADER) + sizeof(RGBQUAD) * (1 << biHeader.biBitCount);
+					int maxColors = 1 << biHeader.biBitCount;
+					int colorCount = biHeader.biClrUsed && biHeader.biClrUsed < (UINT32)maxColors ? (int)biHeader.biClrUsed : maxColors;
+					lpbiLen = sizeof(BITMAPINFOHEADER) + sizeof(RGBQUAD) * maxColors;
 					if (npdisp.usePalette) {
-						lpbiReadLen = sizeof(BITMAPINFOHEADER) + sizeof(UINT16) * (1 << biHeader.biBitCount);
+						lpbiReadLen = sizeof(BITMAPINFOHEADER) + sizeof(UINT16) * colorCount;
 					}
 					else {
-						lpbiReadLen = lpbiLen;
+						lpbiReadLen = sizeof(BITMAPINFOHEADER) + sizeof(RGBQUAD) * colorCount;
 					}
 				}
 				else if ((biHeader.biBitCount == 15 || biHeader.biBitCount == 16 || biHeader.biBitCount == 32) && biHeader.biCompression == BI_BITFIELDS) {
@@ -3364,7 +3582,10 @@ static UINT16 npdisp_func_SetDIBitsToDevice(UINT32 lpDestDevAddr, SINT16 X, SINT
 				RECT cliprect = { 0, 0, npdisp.width, npdisp.height };
 				if (lpClipRectAddr) {
 					NPDISP_RECT rectTmp = { 0 };
-					npdisp_readMemory(&rectTmp, lpClipRectAddr, sizeof(NPDISP_RECT));
+					if (!npdisp_readMemory(&rectTmp, lpClipRectAddr, sizeof(NPDISP_RECT))) {
+						free(transTbl);
+						return retValue;
+					}
 					cliprect.top = rectTmp.top;
 					cliprect.left = rectTmp.left;
 					cliprect.bottom = rectTmp.bottom;
@@ -3411,7 +3632,14 @@ static UINT16 npdisp_func_SetDIBitsToDevice(UINT32 lpDestDevAddr, SINT16 X, SINT
 					BITMAPINFO* lpbi;
 					lpbi = (BITMAPINFO*)malloc(lpbiLen);
 					if (lpbi) {
-						npdisp_readMemory(lpbi, lpBitmapInfoAddr, lpbiReadLen);
+						if (lpbiLen > lpbiReadLen) {
+							memset((UINT8*)lpbi + lpbiReadLen, 0, lpbiLen - lpbiReadLen);
+						}
+						if (!npdisp_readMemory(lpbi, lpBitmapInfoAddr, lpbiReadLen)) {
+							free(lpbi);
+							free(transTbl);
+							return retValue;
+						}
 						UINT32 biCompression = lpbi->bmiHeader.biCompression;
 						if (lpbi->bmiHeader.biCompression != BI_BITFIELDS) {
 							lpbi->bmiHeader.biCompression = BI_RGB;
@@ -3430,8 +3658,9 @@ static UINT16 npdisp_func_SetDIBitsToDevice(UINT32 lpDestDevAddr, SINT16 X, SINT
 						}
 						if (pBitsBase) {
 							UINT8* pBits;
+							bool readOk = true;
 							if (!isCompress) {
-								npdisp_readMemoryWith32Offset(pBitsBase, lpDIBitsAddr >> 16, (lpDIBitsAddr & 0xffff) + (iScanHost - (int)iScan) * stride, cScansHost * stride);
+								readOk = npdisp_readMemoryWith32Offset(pBitsBase, lpDIBitsAddr >> 16, (lpDIBitsAddr & 0xffff) + (iScanHost - (int)iScan) * stride, cScansHost * stride);
 								pBits = pBitsBase;
 							}
 							else {
@@ -3447,24 +3676,30 @@ static UINT16 npdisp_func_SetDIBitsToDevice(UINT32 lpDestDevAddr, SINT16 X, SINT
 										bmiHeaderRLE.biHeight = -bmiHeaderRLE.biHeight; // 逆さで出力
 									}
 									if (lpbi->bmiHeader.biSizeImage != 0) {
-										npdisp_readMemory(cdata, lpDIBitsAddr, rleSize);
+										readOk = npdisp_readMemory(cdata, lpDIBitsAddr, rleSize) != 0;
 									}
 									else {
 										// RLE終端が来るまで読む 最大読み取りサイズは無圧縮サイズとする
 										rleSize = npdisp_RLEBMPReadAndCalcSize(lpDIBitsAddr, bmiHeaderRLE.biCompression, cdata, rleSize);
 									}
-									npdisp_DecompressRLEBMP(&bmiHeaderRLE, cdata, rleSize, (UINT8*)pBitsBase, (UINT8*)pBitsValid);
+									if (readOk && !npdisp.longjmpnum) {
+										npdisp_DecompressRLEBMP(&bmiHeaderRLE, cdata, rleSize, (UINT8*)pBitsBase, (UINT8*)pBitsValid);
+									}
 									free(cdata);
+								}
+								else {
+									readOk = false;
 								}
 								pBits = pBitsBase + (iScanHost - (int)iScan) * stride; // 開始アドレス分をずらす
 							}
-							if (npdisp.longjmpnum == 0) {
+							if (readOk && npdisp.longjmpnum == 0) {
 								HDC tgtDC = npdispwin.hdc;
 								if (height > iScanHost) {
 									int i;
 									NPDISP_PBITMAP_EXT dstPBmp;
 									NPDISP_WINDOWS_BMPHDC bmphdc = { 0 };
-									if (!npdisp_isDisplayDevice(lpDestDevAddr)) {
+									bool isDisplayDevice = npdisp_isDisplayDevice(lpDestDevAddr);
+									if (!isDisplayDevice) {
 										// memory 
 										if (lpDestDevAddr && npdisp_readPBitmap(&dstPBmp, lpDestDevAddr)) {
 											npdisp_PreloadBitmapFromPBITMAP(&dstPBmp, 0, Y + iScanHost, cScansHost, X, biHeader.biWidth);
@@ -3474,7 +3709,11 @@ static UINT16 npdisp_func_SetDIBitsToDevice(UINT32 lpDestDevAddr, SINT16 X, SINT
 											}
 										}
 									}
-									if (npdisp.longjmpnum == 0) {
+									NPDISP_DRAWMODE drawMode = { 0 };
+									if (!npdisp.longjmpnum && lpDrawModeAddr) {
+										readOk = npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(drawMode)) != 0;
+									}
+									if (readOk && npdisp.longjmpnum == 0) {
 										if (npdisp.usePalette) {
 											if (lpbi->bmiHeader.biBitCount <= 8) {
 												int colors = (1 << lpbi->bmiHeader.biBitCount);
@@ -3513,8 +3752,7 @@ static UINT16 npdisp_func_SetDIBitsToDevice(UINT32 lpDestDevAddr, SINT16 X, SINT
 												}
 											}
 										}
-										NPDISP_DRAWMODE drawMode = { 0 };
-										if (npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(NPDISP_DRAWMODE))) {
+										if (lpDrawModeAddr) {
 											if (tgtDC != npdispwin.hdc || memcmp(&drawMode, &npdispwin.lastScreenDrawMode, sizeof(NPDISP_DRAWMODE)) != 0) {
 												if (tgtDC == npdispwin.hdc) npdispwin.lastScreenDrawMode = drawMode;
 												npdisp_AdjustDrawModeColor(&drawMode);
@@ -4067,13 +4305,20 @@ static UINT16 npdisp_func_FastBorder(UINT32 lpRectAddr, UINT16 wHorizBorderThick
 	UINT16 retValue = 0;
 	int dstDevType = 0;
 	HDC tgtDC = npdispwin.hdc;
-	npdisp_readMemory(&dstDevType, lpDestDevAddr, 2);
+	if (!npdisp_readMemory(&dstDevType, lpDestDevAddr, 2)) return retValue;
 	if (dstDevType != 0) {
+		NPDISP_RECT rectBdr = { 0 };
+		if (!npdisp_readMemory(&rectBdr, lpRectAddr, sizeof(rectBdr))) return retValue;
+		NPDISP_RECT clip = { 0 };
+		if (lpClipRectAddr && !npdisp_readMemory(&clip, lpClipRectAddr, sizeof(clip))) return retValue;
+		NPDISP_DRAWMODE drawMode = { 0 };
+		if (lpDrawModeAddr && !npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(drawMode))) return retValue;
+		NPDISP_BRUSH brush = { 0 };
+		if (lpPBrushAddr && !npdisp_readMemory(&brush, lpPBrushAddr, sizeof(brush))) return retValue;
 		// PDEVICE
 		if (lpPBrushAddr) {
 			// ブラシがあれば選択
-			NPDISP_BRUSH brush = { 0 };
-			if (npdisp_readMemory(&brush, lpPBrushAddr, sizeof(NPDISP_BRUSH))) {
+			if (!npdisp.longjmpnum) {
 				if (brush.key != 0) {
 					auto it = npdispwin.brushes.find(brush.key);
 					if (it != npdispwin.brushes.end()) {
@@ -4088,8 +4333,7 @@ static UINT16 npdisp_func_FastBorder(UINT32 lpRectAddr, UINT16 wHorizBorderThick
 				}
 			}
 		}
-		NPDISP_DRAWMODE drawMode = { 0 };
-		if (npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(NPDISP_DRAWMODE))) {
+		if (lpDrawModeAddr) {
 			if (tgtDC != npdispwin.hdc || memcmp(&drawMode, &npdispwin.lastScreenDrawMode, sizeof(NPDISP_DRAWMODE)) != 0) {
 				if (tgtDC == npdispwin.hdc) npdispwin.lastScreenDrawMode = drawMode;
 				npdisp_AdjustDrawModeColor(&drawMode);
@@ -4102,8 +4346,7 @@ static UINT16 npdisp_func_FastBorder(UINT32 lpRectAddr, UINT16 wHorizBorderThick
 		HRGN hRgn = NULL;
 		if (lpClipRectAddr) {
 			RECT cliprect = { 0 };
-			NPDISP_RECT rectTmp = { 0 };
-			npdisp_readMemory(&rectTmp, lpClipRectAddr, sizeof(NPDISP_RECT));
+			const NPDISP_RECT& rectTmp = clip;
 			cliprect.top = rectTmp.top;
 			cliprect.left = rectTmp.left;
 			cliprect.bottom = rectTmp.bottom;
@@ -4111,9 +4354,6 @@ static UINT16 npdisp_func_FastBorder(UINT32 lpRectAddr, UINT16 wHorizBorderThick
 			hRgn = CreateRectRgn(cliprect.left, cliprect.top, cliprect.right, cliprect.bottom);
 			SelectClipRgn(tgtDC, hRgn);
 		}
-
-		NPDISP_RECT rectBdr = { 0 };
-		npdisp_readMemory(&rectBdr, lpRectAddr, sizeof(NPDISP_RECT));
 
 		int tx = wVertBorderThick;
 		int ty = wHorizBorderThick;
@@ -4142,7 +4382,7 @@ static UINT16 npdisp_func_Output(UINT32 lpDestDevAddr, UINT16 wStyle, UINT16 wCo
 	NPDISP_WINDOWS_BMPHDC bmphdc = { 0 };
 	int dstDevType = 0;
 	HDC tgtDC = npdispwin.hdc;
-	npdisp_readMemory(&dstDevType, lpDestDevAddr, 2);
+	if (!npdisp_readMemory(&dstDevType, lpDestDevAddr, 2)) return retValue;
 	bool isDisplayDevice = npdisp_isDisplayDevice(lpDestDevAddr);
 
 	HPEN curPen = NULL;
@@ -4198,7 +4438,7 @@ static UINT16 npdisp_func_Output(UINT32 lpDestDevAddr, UINT16 wStyle, UINT16 wCo
 		switch (wStyle) {
 		case 18: // OS_POLYLINE
 		{
-			npdisp_func_Output_GetXYRange_POLYLINE(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr);
+			if (!npdisp_func_Output_GetXYRange_POLYLINE(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr)) return retValue;
 			break;
 		}
 		case 80: // OS_BEGINNSCAN
@@ -4208,55 +4448,55 @@ static UINT16 npdisp_func_Output(UINT32 lpDestDevAddr, UINT16 wStyle, UINT16 wCo
 		}
 		case 4: // OS_SCANLINES
 		{
-			npdisp_func_Output_GetXYRange_SCANLINES(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr);
+			if (!npdisp_func_Output_GetXYRange_SCANLINES(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr)) return retValue;
 			break;
 		}
 		case 6: // OS_RECTANGLE
 		{
-			npdisp_func_Output_GetXYRange_RECTANGLE(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr, ptBuf);
+			if (!npdisp_func_Output_GetXYRange_RECTANGLE(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr, ptBuf)) return retValue;
 			break;
 		}
 		case 20: // OS_WINDPOLYGON
 		case 22: // OS_ALTPOLYGON
 		{
-			npdisp_func_Output_GetXYRange_POLYGON(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr);
+			if (!npdisp_func_Output_GetXYRange_POLYGON(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr)) return retValue;
 			break;
 		}
 		case 55: // OS_CIRCLE
 		case 7: // OS_ELLIPSE 
 		{
-			npdisp_func_Output_GetXYRange_ELLIPSE(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr, ptBuf);
+			if (!npdisp_func_Output_GetXYRange_ELLIPSE(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr, ptBuf)) return retValue;
 			break;
 		}
 		case 3: // OS_ARC
 		{
-			npdisp_func_Output_GetXYRange_ARC(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr);
+			if (!npdisp_func_Output_GetXYRange_ARC(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr)) return retValue;
 			break;
 		}
 		case 23: // OS_PIE
 		{
-			npdisp_func_Output_GetXYRange_PIE(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr);
+			if (!npdisp_func_Output_GetXYRange_PIE(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr)) return retValue;
 			break;
 		}
 		case 39: // OS_CHORD 
 		{
-			npdisp_func_Output_GetXYRange_CHORD(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr);
+			if (!npdisp_func_Output_GetXYRange_CHORD(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr)) return retValue;
 			break;
 		}
 		case 72: // OS_ROUNDRECT 
 		{
-			npdisp_func_Output_GetXYRange_ROUNDRECT(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr, ptBuf);
+			if (!npdisp_func_Output_GetXYRange_ROUNDRECT(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr, ptBuf)) return retValue;
 			break;
 		}
 		case 1: // OS_POLYBEZIER 
 		{
-			npdisp_func_Output_GetXYRange_POLYBEZIER(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr);
+			if (!npdisp_func_Output_GetXYRange_POLYBEZIER(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr)) return retValue;
 			break;
 		}
 		case (0x4000 | 20): // OS_POLYPOLYGON | OS_WINDPOLYGON
 		case (0x4000 | 22): // OS_POLYPOLYGON | OS_ALTPOLYGON
 		{
-			npdisp_func_Output_GetXYRange_POLYPOLYGON(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr);
+			if (!npdisp_func_Output_GetXYRange_POLYPOLYGON(&dstBeginX, &dstWidth, &dstBeginLine, &dstNumLines, curPenWidth, curBrush, wCount, lpPointsAddr)) return retValue;
 			break;
 		}
 		default:
@@ -4272,13 +4512,15 @@ static UINT16 npdisp_func_Output(UINT32 lpDestDevAddr, UINT16 wStyle, UINT16 wCo
 			case 6: // OS_RECTANGLE
 			case 55: // OS_CIRCLE
 			case 7: // OS_ELLIPSE 
-				npdisp_readMemory(ptBuf, lpPointsAddr, sizeof(NPDISP_POINT) * 2);
+				if (!npdisp_readMemory(ptBuf, lpPointsAddr, sizeof(NPDISP_POINT) * 2)) return retValue;
 				break;
 			case 72: // OS_ROUNDRECT 
-				npdisp_readMemory(ptBuf, lpPointsAddr, sizeof(NPDISP_POINT) * 3);
+				if (!npdisp_readMemory(ptBuf, lpPointsAddr, sizeof(NPDISP_POINT) * 3)) return retValue;
 				break;
 		}
 	}
+
+	if (npdisp.longjmpnum) return retValue;
 
 	// 負になっていたら補正
 	if (dstBeginLine < 0) {
@@ -4306,7 +4548,14 @@ static UINT16 npdisp_func_Output(UINT32 lpDestDevAddr, UINT16 wStyle, UINT16 wCo
 				tgtDC = NULL;
 			}
 		}
-		if (npdisp.longjmpnum == 0) {
+		if (npdisp.longjmpnum == 0 && (isDisplayDevice || bmphdc.hdc)) {
+			NPDISP_DRAWMODE drawMode = { 0 };
+			NPDISP_RECT clip = { 0 };
+			if ((lpDrawModeAddr && !npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(drawMode))) ||
+				(lpClipRectAddr && !npdisp_readMemory(&clip, lpClipRectAddr, sizeof(clip)))) {
+				if (bmphdc.hdc) npdisp_FreeBitmap(&bmphdc);
+				return retValue;
+			}
 			// ペンがあれば選択
 			if (curPen) {
 				SelectObject(tgtDC, curPen);
@@ -4321,8 +4570,7 @@ static UINT16 npdisp_func_Output(UINT32 lpDestDevAddr, UINT16 wStyle, UINT16 wCo
 			else {
 				SelectObject(tgtDC, GetStockObject(NULL_BRUSH));
 			}
-			NPDISP_DRAWMODE drawMode = { 0 };
-			if (npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(NPDISP_DRAWMODE))) {
+			if (lpDrawModeAddr) {
 				if (tgtDC != npdispwin.hdc || memcmp(&drawMode, &npdispwin.lastScreenDrawMode, sizeof(NPDISP_DRAWMODE)) != 0) {
 					if (tgtDC == npdispwin.hdc) npdispwin.lastScreenDrawMode = drawMode;
 					npdisp_AdjustDrawModeColor(&drawMode);
@@ -4335,8 +4583,7 @@ static UINT16 npdisp_func_Output(UINT32 lpDestDevAddr, UINT16 wStyle, UINT16 wCo
 			HRGN hRgn = NULL;
 			if (lpClipRectAddr) {
 				RECT cliprect = { 0 };
-				NPDISP_RECT rectTmp = { 0 };
-				npdisp_readMemory(&rectTmp, lpClipRectAddr, sizeof(NPDISP_RECT));
+				const NPDISP_RECT& rectTmp = clip;
 				cliprect.top = rectTmp.top;
 				cliprect.left = rectTmp.left;
 				cliprect.bottom = rectTmp.bottom;
@@ -4361,7 +4608,7 @@ static UINT16 npdisp_func_Output(UINT32 lpDestDevAddr, UINT16 wStyle, UINT16 wCo
 			case 4: // OS_SCANLINES
 			{
 				success = npdisp_func_Output_SCANLINES(tgtDC, &bmphdc, &dstPBmp, curPenWidth, curBrush, wCount, lpPointsAddr);
-				retValue = 1;
+				retValue = success ? 1 : 0xffff;
 				break;
 			}
 			case 6: // OS_RECTANGLE
@@ -4415,7 +4662,7 @@ static UINT16 npdisp_func_Output(UINT32 lpDestDevAddr, UINT16 wStyle, UINT16 wCo
 			}
 			case 1: // OS_POLYBEZIER 
 			{
-				npdisp_func_Output_POLYBEZIER(tgtDC, &bmphdc, &dstPBmp, curPenWidth, curBrush, wCount, lpPointsAddr);
+				success = npdisp_func_Output_POLYBEZIER(tgtDC, &bmphdc, &dstPBmp, curPenWidth, curBrush, wCount, lpPointsAddr);
 				retValue = 1;
 				break;
 			}
@@ -4437,7 +4684,8 @@ static UINT16 npdisp_func_Output(UINT32 lpDestDevAddr, UINT16 wStyle, UINT16 wCo
 				break;
 			}
 			}
-			if (success && bmphdc.hdc) {
+			if (npdisp.longjmpnum) retValue = 0xffff;
+			if (success && !npdisp.longjmpnum && bmphdc.hdc) {
 				// 書き戻し
 				npdisp_WriteBitmapToPBITMAP(&dstPBmp, &bmphdc, dstBeginLine, dstNumLines, dstBeginX, dstWidth);
 			}
@@ -4463,6 +4711,9 @@ static UINT16 npdisp_func_Output(UINT32 lpDestDevAddr, UINT16 wStyle, UINT16 wCo
 				}
 				npdisp.updated = 1;
 			}
+		}
+		else if (bmphdc.hdc) {
+			npdisp_FreeBitmap(&bmphdc);
 		}
 	}
 	else {
@@ -4516,7 +4767,7 @@ static UINT32 npdisp_func_Pixel(UINT32 lpDestDevAddr, UINT16 X, UINT16 Y, UINT32
 				npdisp.updated = 1;
 			}
 		}
-		else {
+		else if (!lpDrawModeAddr && !npdisp.longjmpnum) {
 			retValue = GetPixel(tgtDC, X, Y);
 			if (npdisp.usePalette && npdisp.bpp == 8) {
 				retValue = (retValue & 0xff) | 0xff000000; // to palette index
@@ -4730,13 +4981,17 @@ static void npdisp_func_SetPalette(UINT16 nStartIndex, UINT16 nNumEntries, UINT3
 	if (nStartIndex < NELEMENTS(npdisp_palette_rgb256)) {
 		UINT32 endIdx = (UINT32)nStartIndex + nNumEntries;
 		if (endIdx > NELEMENTS(npdisp_palette_rgb256)) endIdx = NELEMENTS(npdisp_palette_rgb256);
-		for (int i = nStartIndex; i < endIdx; i++) {
-			UINT32 col = npdisp_readMemory32(lpPaletteAddr);
+		UINT32 colors[NELEMENTS(npdisp_palette_rgb256)];
+		for (UINT32 i = nStartIndex; i < endIdx; i++) {
+			if (!npdisp_readMemory(&colors[i], lpPaletteAddr, sizeof(UINT32))) return;
+			lpPaletteAddr += 4;
+		}
+		for (UINT32 i = nStartIndex; i < endIdx; i++) {
+			UINT32 col = colors[i];
 			//npdisp_palette_rgb256[i].reserved = (col >> 24) & 0xff;
 			npdisp_palette_rgb256[i].b = (col >> 16) & 0xff;
 			npdisp_palette_rgb256[i].g = (col >> 8) & 0xff;
 			npdisp_palette_rgb256[i].r = col & 0xff;
-			lpPaletteAddr += 4;
 		}
 		if (npdisp.mm_bmpinfoAddr) {
 			UINT32 palAddr = npdisp.mm_bmpinfoAddr + sizeof(BITMAPINFOHEADER) + sizeof(RGBQUAD) * nStartIndex;
@@ -4759,7 +5014,9 @@ static void npdisp_func_SetPalTrans(UINT32 lpIndexesAddr)
 	if (!npdisp.usePalette) return;
 
 	if (lpIndexesAddr) {
-		npdisp_readMemory(npdisp_palette_transTbl, lpIndexesAddr, sizeof(npdisp_palette_transTbl));
+		UINT16 transTbl[NELEMENTS(npdisp_palette_transTbl)];
+		if (!npdisp_readMemory(transTbl, lpIndexesAddr, sizeof(transTbl))) return;
+		memcpy(npdisp_palette_transTbl, transTbl, sizeof(transTbl));
 	}
 	else {
 		for (int i = 0; i < NELEMENTS(npdisp_palette_transTbl); i++) {
@@ -4774,7 +5031,7 @@ static void npdisp_func_UpdateColors(SINT16 wStartX, SINT16 wStartY, UINT16 wExt
 	if (npdisp.bpp != 8) return;
 
 	UINT16 transTbl[256];
-	npdisp_readMemory(transTbl, lpTranslateAddr, sizeof(transTbl));
+	if (!npdisp_readMemory(transTbl, lpTranslateAddr, sizeof(transTbl))) return;
 
 	int colors = (npdisp.bpp <= 8) ? (1 << npdisp.bpp) : 0;
 
@@ -4831,6 +5088,7 @@ static UINT16 npdisp_func_GetCharWidth(UINT32 lpDestDevAddr, UINT32 lpBufferAddr
 static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 DestX, SINT16 DestY, SINT16 DestXE, SINT16 DestYE, UINT16 SrcX, UINT16 SrcY, UINT16 SrcXE, UINT16 SrcYE, UINT32 lpBitsAddr, UINT32 lpBitmapInfoAddr, UINT32 lpTranslateAddr, UINT32 dwROP, UINT32 lpPBrushAddr, UINT32 lpDrawModeAddr, UINT32 lpClipRectAddr)
 {
 	UINT16 retValue = -1;
+	if (npdisp.longjmpnum) return retValue;
 
 	int stretchMode = COLORONCOLOR;
 
@@ -4840,7 +5098,7 @@ static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 De
 	RECT cliprect = { 0, 0, npdisp.width, npdisp.height };
 	if (lpClipRectAddr) {
 		NPDISP_RECT rectTmp = { 0 };
-		npdisp_readMemory(&rectTmp, lpClipRectAddr, sizeof(NPDISP_RECT));
+		if (!npdisp_readMemory(&rectTmp, lpClipRectAddr, sizeof(NPDISP_RECT))) return retValue;
 		cliprect.top = rectTmp.top;
 		cliprect.left = rectTmp.left;
 		cliprect.bottom = rectTmp.bottom;
@@ -4852,16 +5110,19 @@ static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 De
 		}
 	}
 	BITMAPINFOHEADER biHeader = { 0 };
-	npdisp_readMemory(&biHeader, lpBitmapInfoAddr, sizeof(BITMAPINFOHEADER));
+	if (!npdisp_readMemory(&biHeader, lpBitmapInfoAddr, sizeof(BITMAPINFOHEADER))) return retValue;
+	if (!fGet && biHeader.biCompression != BI_RGB && biHeader.biCompression != BI_BITFIELDS) return retValue;
 	if (npdisp.longjmpnum == 0) {
 		TRACEOUTSDIB(("(w:%d, h:%d) Y:%d %d, X:%d %d", biHeader.biWidth, biHeader.biHeight, DestY, DestYE, DestX, DestXE));
 		int dstDevType = 0;
 		HDC tgtDC = npdispwin.hdc;
-		npdisp_readMemory(&dstDevType, lpPDevice, 2);
+		if (!npdisp_readMemory(&dstDevType, lpPDevice, 2)) return retValue;
 		NPDISP_PBITMAP_EXT dstPBmp;
 		NPDISP_WINDOWS_BMPHDC bmphdc = { 0 };
 		bool toBitmap = false;
-		if (!npdisp_isDisplayDevice(lpPDevice)) {
+		bool isDisplayDevice = npdisp_isDisplayDevice(lpPDevice);
+		if (npdisp.longjmpnum) return retValue;
+		if (!isDisplayDevice) {
 			// memory 
 			if (lpPDevice && npdisp_readPBitmap(&dstPBmp, lpPDevice)) {
 				npdisp_PreloadBitmapFromPBITMAP(&dstPBmp, 0, DestY, absDestYE, DestX, absDestXE);
@@ -4870,13 +5131,27 @@ static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 De
 					toBitmap = true;
 				}
 			}
+			if (!toBitmap) return retValue;
 		}
-		if (npdisp.version >= 4 && npdisp.isWin9x) {
-			if (lpDrawModeAddr) stretchMode = npdisp_readMemory16(lpDrawModeAddr + 36); // Win9x StretchBltModeを読む
+		if (npdisp.version >= 4) {
+			if (npdisp.isWin9x) {
+				if (lpDrawModeAddr) {
+					UINT16 mode;
+					if (!npdisp_readMemory(&mode, lpDrawModeAddr + 36, sizeof(mode))) goto freeBitmap;
+					stretchMode = mode; // Win9x StretchBltModeを読む
+				}
+			}
+			else {
+				if (lpDrawModeAddr) {
+					UINT16 mode;
+					if (!npdisp_readMemory(&mode, lpDrawModeAddr + 0x40, sizeof(mode))) goto freeBitmap;
+					stretchMode = mode; // Win3.1 StretchBltModeを読む
+				}
+			}
 		}
 		else {
 			if (toBitmap) {
-				if (dstPBmp.bmBitsPixel == 1) return 0xffff; //モノクロソースの時はCOLORONCOLOR以外だと致命的なのでGDIにやらせる
+				if (dstPBmp.bmBitsPixel == 1) goto freeBitmap; //モノクロソースの時はCOLORONCOLOR以外だと致命的なのでGDIにやらせる
 			}
 			else {
 				if (npdisp.bpp == 1) return 0xffff; //モノクロソースの時はCOLORONCOLOR以外だと致命的なのでGDIにやらせる
@@ -4891,20 +5166,22 @@ static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 De
 			int lpbiReadLen = 0;
 			int lpbiWriteLen = 0;
 			if (biHeader.biBitCount <= 8) {
-				lpbiLen = sizeof(BITMAPINFOHEADER) + sizeof(RGBQUAD) * (1 << biHeader.biBitCount);
+				int maxColors = 1 << biHeader.biBitCount;
+				int colorCount = biHeader.biClrUsed && biHeader.biClrUsed < (UINT32)maxColors ? (int)biHeader.biClrUsed : maxColors;
+				lpbiLen = sizeof(BITMAPINFOHEADER) + sizeof(RGBQUAD) * maxColors;
 				if (npdisp.usePalette) {
 					if (!lpTranslateAddr) {
-						lpbiReadLen = sizeof(BITMAPINFOHEADER) + sizeof(UINT16) * (1 << biHeader.biBitCount);
+						lpbiReadLen = sizeof(BITMAPINFOHEADER) + sizeof(UINT16) * colorCount;
 						lpbiWriteLen = lpbiReadLen;
 					}
 					else {
-						lpbiReadLen = sizeof(BITMAPINFOHEADER) + sizeof(RGBQUAD) * (1 << biHeader.biBitCount);
-						lpbiWriteLen = lpbiLen;
+						lpbiReadLen = sizeof(BITMAPINFOHEADER) + sizeof(RGBQUAD) * colorCount;
+						lpbiWriteLen = lpbiReadLen;
 					}
 				}
 				else {
-					lpbiReadLen = lpbiLen;
-					lpbiWriteLen = lpbiLen;
+					lpbiReadLen = sizeof(BITMAPINFOHEADER) + sizeof(RGBQUAD) * colorCount;
+					lpbiWriteLen = lpbiReadLen;
 				}
 				if (lpbiLen < lpbiReadLen) {
 					lpbiLen = lpbiReadLen;
@@ -4925,11 +5202,11 @@ static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 De
 				if (lpbiLen > lpbiReadLen) {
 					memset((UINT8*)lpbi + lpbiReadLen, 0, lpbiLen - lpbiReadLen);
 				}
-				npdisp_readMemory(lpbi, lpBitmapInfoAddr, lpbiReadLen);
+				UINT16* transTbl = NULL; // transTblはbiBitCountによらずUINT16配列に変換する
+				if (!npdisp_readMemory(lpbi, lpBitmapInfoAddr, lpbiReadLen)) goto freeBitmapInfo;
 				if (lpBitsAddr) {
 					bool useRGBBlt = false;
-					UINT16* transTbl = NULL; // transTblはbiBitCountによらずUINT16配列に変換する
-					int colors = (1 << lpbi->bmiHeader.biBitCount);
+					int colors = lpbi->bmiHeader.biBitCount <= 8 ? (1 << lpbi->bmiHeader.biBitCount) : 0;
 					if (lpTranslateAddr && npdisp.bpp <= 8) {
 						if (lpbi->bmiHeader.biBitCount == 8) {
 							if (fGet) {
@@ -4946,13 +5223,12 @@ static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 De
 									}
 									free(transTbl8);
 								}
+								if (!transTbl) goto freeBitmapInfo;
 							}
 							else {
 								// 2byte x 256色 で渡される?
 								transTbl = (UINT16*)malloc(colors * sizeof(UINT16));
-								if (transTbl) {
-									npdisp_readMemory(transTbl, lpTranslateAddr, colors * sizeof(UINT16));
-								}
+								if (!transTbl || !npdisp_readMemory(transTbl, lpTranslateAddr, colors * sizeof(UINT16))) goto freeBitmapInfo;
 							}
 						}
 						else {
@@ -4964,16 +5240,12 @@ static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 De
 								if (lpbi->bmiHeader.biBitCount == 4) {
 									// 2byte x 16色 で渡される?
 									transTbl = (UINT16*)malloc(colors * sizeof(UINT16));
-									if (transTbl) {
-										npdisp_readMemory(transTbl, lpTranslateAddr, colors * sizeof(UINT16));
-									}
+									if (!transTbl || !npdisp_readMemory(transTbl, lpTranslateAddr, colors * sizeof(UINT16))) goto freeBitmapInfo;
 								}
 								else if (lpbi->bmiHeader.biBitCount == 1) {
 									// 2byte x 2色 で渡される？
 									transTbl = (UINT16*)malloc(colors * sizeof(UINT16));
-									if (transTbl) {
-										npdisp_readMemory(transTbl, lpTranslateAddr, colors * sizeof(UINT16));
-									}
+									if (!transTbl || !npdisp_readMemory(transTbl, lpTranslateAddr, colors * sizeof(UINT16))) goto freeBitmapInfo;
 								}
 							}
 						}
@@ -5026,7 +5298,7 @@ static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 De
 									lpbi->bmiColors[i].rgbReserved = 0;
 								}
 								if (fGet) {
-									npdisp_writeMemory(lpbi, lpBitmapInfoAddr, lpbiReadLen); // 変更したパレットを書き戻し
+									if (!npdisp_writeMemory(lpbi, lpBitmapInfoAddr, lpbiReadLen)) goto freeBitmapInfo; // 変更したパレットを書き戻し
 								}
 							}
 						}
@@ -5041,7 +5313,7 @@ static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 De
 									lpbi->bmiColors[i].rgbReserved = 0;
 								}
 								if (fGet) {
-									npdisp_writeMemory(lpbi, lpBitmapInfoAddr, lpbiReadLen); // 変更したパレットを書き戻し
+									if (!npdisp_writeMemory(lpbi, lpBitmapInfoAddr, lpbiReadLen)) goto freeBitmapInfo; // 変更したパレットを書き戻し
 								}
 							}
 						}
@@ -5056,7 +5328,7 @@ static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 De
 									lpbi->bmiColors[i].rgbReserved = 0;
 								}
 								if (fGet) {
-									npdisp_writeMemory(lpbi, lpBitmapInfoAddr, lpbiReadLen); // 変更したパレットを書き戻し
+									if (!npdisp_writeMemory(lpbi, lpBitmapInfoAddr, lpbiReadLen)) goto freeBitmapInfo; // 変更したパレットを書き戻し
 								}
 							}
 						}
@@ -5079,14 +5351,21 @@ static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 De
 							bool hasError = false;
 							if (lpbi->bmiHeader.biHeight < 0) {
 								int bottomUpY = bmpHeight - SrcY - height;
-								npdisp_readMemoryWith32Offset((UINT8*)pBits + stride * SrcY, lpBitsAddr >> 16, (lpBitsAddr & 0xffff) + stride * bottomUpY, stride * height);
+								hasError = !npdisp_readMemoryWith32Offset((UINT8*)pBits + stride * SrcY, lpBitsAddr >> 16, (lpBitsAddr & 0xffff) + stride * bottomUpY, stride * height);
 							}
 							else {
 								// Bottom-up換算
 								int bottomUpY = bmpHeight - SrcY - height;
-								npdisp_readMemoryWith32Offset((UINT8*)pBits + stride * bottomUpY, lpBitsAddr >> 16, (lpBitsAddr & 0xffff) + stride * bottomUpY, stride * height);
+								hasError = !npdisp_readMemoryWith32Offset((UINT8*)pBits + stride * bottomUpY, lpBitsAddr >> 16, (lpBitsAddr & 0xffff) + stride * bottomUpY, stride * height);
 							}
-							if (!hasError) {
+							// ページフォールト時はOUT命令が再実行されるため、不完全なDIBで描画しない。
+							if (!hasError && npdisp.longjmpnum == 0) {
+								NPDISP_DRAWMODE drawMode = { 0 };
+								if (lpDrawModeAddr && !npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(NPDISP_DRAWMODE))) goto freeDIB;
+								NPDISP_BRUSH brush = { 0 };
+								if (lpPBrushAddr && !npdisp_readMemory(&brush, lpPBrushAddr, sizeof(NPDISP_BRUSH))) goto freeDIB;
+								if (npdisp.longjmpnum) goto freeDIB;
+
 								bool palChanged = false;
 								if (npdisp.usePalette) {
 									if (lpbi->bmiHeader.biBitCount > 8 || useRGBBlt) {
@@ -5104,8 +5383,7 @@ static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 De
 										}
 									}
 								}
-								NPDISP_DRAWMODE drawMode = { 0 };
-								if (npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(NPDISP_DRAWMODE))) {
+								if (lpDrawModeAddr) {
 									if (hdc != npdispwin.hdc || memcmp(&drawMode, &npdispwin.lastScreenDrawMode, sizeof(NPDISP_DRAWMODE)) != 0) {
 										if (hdc == npdispwin.hdc) npdispwin.lastScreenDrawMode = drawMode;
 										npdisp_AdjustDrawModeColor(&drawMode);
@@ -5117,17 +5395,11 @@ static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 De
 								}
 
 								HBRUSH brs = NULL;
-								if (lpPBrushAddr) {
-									// ブラシがあれば選択
-									NPDISP_BRUSH brush = { 0 };
-									if (npdisp_readMemory(&brush, lpPBrushAddr, sizeof(NPDISP_BRUSH))) {
-										if (brush.key != 0) {
-											auto it = npdispwin.brushes.find(brush.key);
-											if (it != npdispwin.brushes.end()) {
-												NPDISP_HOSTBRUSH value = it->second;
-												brs = value.brs;
-											}
-										}
+								if (lpPBrushAddr && brush.key != 0) {
+									auto it = npdispwin.brushes.find(brush.key);
+									if (it != npdispwin.brushes.end()) {
+										NPDISP_HOSTBRUSH value = it->second;
+										brs = value.brs;
 									}
 								}
 
@@ -5153,11 +5425,11 @@ static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 De
 										StretchBlt(hdc, DestX, DestY, DestXE, DestYE, tgtDC, SrcX, adjustedSrcY, SrcXE, adjustedSrcYE, dwROP);
 									}
 									if (lpbi->bmiHeader.biHeight < 0) {
-										npdisp_writeMemoryWith32Offset((UINT8*)pBits + stride * SrcY, lpBitsAddr >> 16, (lpBitsAddr & 0xffff), stride * height);
+										hasError = !npdisp_writeMemoryWith32Offset((UINT8*)pBits + stride * SrcY, lpBitsAddr >> 16, (lpBitsAddr & 0xffff), stride * height);
 									}
 									else {
 										// Bottom-up換算
-										npdisp_writeMemoryWith32Offset((UINT8*)pBits + stride * bottomUpY, lpBitsAddr >> 16, (lpBitsAddr & 0xffff) + stride * bottomUpY, stride * height);
+										hasError = !npdisp_writeMemoryWith32Offset((UINT8*)pBits + stride * bottomUpY, lpBitsAddr >> 16, (lpBitsAddr & 0xffff) + stride * bottomUpY, stride * height);
 									}
 									if (brs) {
 										SelectObject(hdc, oldBrush);
@@ -5199,7 +5471,7 @@ static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 De
 										SelectClipRgn(tgtDC, NULL);
 									}
 								}
-								retValue = height;
+								if (!hasError && npdisp.longjmpnum == 0) retValue = height;
 
 								if (hRgn) {
 									DeleteObject(hRgn);
@@ -5211,17 +5483,20 @@ static UINT16 npdisp_func_StretchDIBits(UINT32 lpPDevice, UINT16 fGet, SINT16 De
 								}
 							}
 
+						freeDIB:
 							SelectObject(hdc, hOldBmp);
 							DeleteObject(hBmp);
 						}
 					}
-					if (transTbl) {
-						free(transTbl);
-					}
+				}
+			freeBitmapInfo:
+				if (transTbl) {
+					free(transTbl);
 				}
 				free(lpbi);
 			}
 		}
+	freeBitmap:
 		if (toBitmap) {
 			npdisp_FreeBitmap(&bmphdc);
 		}
@@ -5322,18 +5597,23 @@ void npdisp_exec(void) {
 	// 排他開始
 	npdispcs_enter_criticalsection();
 
-	if (version >= 1) {
+	NPDISP_REQUEST req;
+	if (version >= 1 && npdisp_readMemory(&req, npdisp.dataAddr, sizeof(req))) { // 全体読み込み
 		UINT16 retCode = NPDISP_RETCODE_SUCCESS;
-		NPDISP_REQUEST req;
-		npdisp_readMemory(&req, npdisp.dataAddr, sizeof(req)); // 全体読み込み
+		bool gdiResponseWritten = false;
 		npdisp.version = req.version; // プロトコルバージョン
 		switch (req.funcOrder) {
 		case NPDISP_FUNCORDER_NP2INITIALIZE:
 		{
 			TRACEOUT(("Initialize"));
-			npdisp_func_NP2Initialize(req.parameters.init.dpiX, req.parameters.init.dpiY, req.parameters.init.width, req.parameters.init.height, req.parameters.init.bpp, req.parameters.init.isWin9x, req.reserved, req.parameters.init.bmpinfoAddr, req.parameters.init.beginAccessAddr, req.parameters.init.endAccessAddr, req.parameters.init.dcibufAddr, req.parameters.init.dciBeginAccessAddr, req.parameters.init.dciEndAccessAddr, req.parameters.init.dciDestroySurfaceAddr, req.parameters.init.vramLinearAddr, req.parameters.init.vramPhysicalAddr, req.parameters.init.ddCallbacksAddr, req.parameters.init.ddSurfaceCallbacksAddr, req.parameters.init.ddHalInfoAddr, req.parameters.init.ddModeInfoAddr, req.parameters.init.ddPaletteCallbacksAddr, req.parameters.init.ddVidMemAddr, req.parameters.init.ddBridgeInfoAddr, req.parameters.init.d3dGlobalDriverDataAddr, req.parameters.init.d3dHalCallbacksAddr);
+			npdisp_func_NP2Initialize(req.parameters.init.dpiX, req.parameters.init.dpiY, req.parameters.init.width, req.parameters.init.height, req.parameters.init.bpp, req.parameters.init.isWin9x, req.parameters.init.isWin30, req.reserved, req.parameters.init.bmpinfoAddr, req.parameters.init.beginAccessAddr, req.parameters.init.endAccessAddr, req.parameters.init.dcibufAddr, req.parameters.init.dciBeginAccessAddr, req.parameters.init.dciEndAccessAddr, req.parameters.init.dciDestroySurfaceAddr, req.parameters.init.vramLinearAddr, req.parameters.init.vramPhysicalAddr, req.parameters.init.ddCallbacksAddr, req.parameters.init.ddSurfaceCallbacksAddr, req.parameters.init.ddHalInfoAddr, req.parameters.init.ddModeInfoAddr, req.parameters.init.ddPaletteCallbacksAddr, req.parameters.init.ddVidMemAddr, req.parameters.init.ddBridgeInfoAddr, req.parameters.init.d3dGlobalDriverDataAddr, req.parameters.init.d3dHalCallbacksAddr);
 			break;
 		}
+#if defined(SUPPORT_NPDISP_GDIPATCH)
+		case NPDISP_FUNCORDER_GDIPATCH:
+			retCode = npdisp_gdipatch_command(req);
+			break;
+#endif
 		case NPDISP_FUNCORDER_Enable:
 		{
 			TRACEOUT(("Enable"));
@@ -5382,8 +5662,23 @@ void npdisp_exec(void) {
 		{
 			TRACEOUT(("RealizeObject"));
 			// オブジェクト生成と破棄
-			const UINT32 retValue = npdisp_func_RealizeObject(req.parameters.RealizeObject.lpDestDevAddr, req.parameters.RealizeObject.wStyle, req.parameters.RealizeObject.lpInObjAddr, req.parameters.RealizeObject.lpOutObjAddr, req.parameters.RealizeObject.lpTextXFormAddr);
-			npdisp_writeMemory32(retValue, req.parameters.RealizeObject.lpRetValueAddr);
+			NPDISP_GDI_REALIZE_PENDING pending = { 0 };
+			UINT32 retValue = npdisp_func_RealizeObject(req.parameters.RealizeObject.lpDestDevAddr, req.parameters.RealizeObject.wStyle, req.parameters.RealizeObject.lpInObjAddr, req.parameters.RealizeObject.lpOutObjAddr, req.parameters.RealizeObject.lpTextXFormAddr, &pending);
+			const SINT16 style = (SINT16)req.parameters.RealizeObject.wStyle;
+			if (style == 1 || style == -1 || style == 2 || style == -2) {
+				// 戻り値・ReturnCodeのページフォールトでも登録を繰り返さない
+				bool ok = npdisp_writeMemoryReplay(&retValue, req.parameters.RealizeObject.lpRetValueAddr, sizeof(retValue)) &&
+					npdisp_writeMemoryReplay(&retCode, npdisp.dataAddr + 4, sizeof(retCode));
+#if NPDISP_GDI_DIAGNOSTICS
+				npdisp_finishGdiRealizeWithDiagnostics(&pending, style, req.parameters.RealizeObject.lpDestDevAddr, req.parameters.RealizeObject.lpInObjAddr, req.parameters.RealizeObject.lpOutObjAddr, req.parameters.RealizeObject.lpTextXFormAddr, retValue, ok && retValue != 0 && !npdisp.longjmpnum, false);
+#else
+				npdisp_finishGdiRealize(&pending, ok && retValue != 0 && !npdisp.longjmpnum);
+#endif
+				gdiResponseWritten = true;
+			}
+			else {
+				npdisp_writeMemory32(retValue, req.parameters.RealizeObject.lpRetValueAddr);
+			}
 			break;
 		}
 		case NPDISP_FUNCORDER_Control:
@@ -5611,7 +5906,7 @@ void npdisp_exec(void) {
 			retCode = NPDISP_RETCODE_FAILED;
 			break;
 		}
-		npdisp_writeReturnCode(&req, npdisp.dataAddr, retCode); // ReturnCode書き込み
+		if (!gdiResponseWritten) npdisp_writeReturnCode(&req, npdisp.dataAddr, retCode); // ReturnCode書き込み
 	}
 	
 	// 排他終了
@@ -5756,16 +6051,33 @@ void npdisp_exec_fast(void) {
 	}
 	case NPDISP_FUNCORDER_RealizeObject:
 	{
-		NPDISP_REQUEST req;
-		NPDISP_REQUEST_READFROMSTACK(req, parameters.RealizeObject, lpDestDevAddr);
-		NPDISP_REQUEST_READFROMSTACK(req, parameters.RealizeObject, wStyle);
-		NPDISP_REQUEST_READFROMSTACK(req, parameters.RealizeObject, lpInObjAddr);
-		NPDISP_REQUEST_READFROMSTACK(req, parameters.RealizeObject, lpOutObjAddr);
-		NPDISP_REQUEST_READFROMSTACK(req, parameters.RealizeObject, lpTextXFormAddr);
+		NPDISP_REQUEST req = { 0 };
+		if (!NPDISP_REQUEST_READFROMSTACK(req, parameters.RealizeObject, lpDestDevAddr) ||
+			!NPDISP_REQUEST_READFROMSTACK(req, parameters.RealizeObject, wStyle) ||
+			!NPDISP_REQUEST_READFROMSTACK(req, parameters.RealizeObject, lpInObjAddr) ||
+			!NPDISP_REQUEST_READFROMSTACK(req, parameters.RealizeObject, lpOutObjAddr) ||
+			!NPDISP_REQUEST_READFROMSTACK(req, parameters.RealizeObject, lpTextXFormAddr)) {
+			npdisp_gdi_log("NPGDI STACK_READ_FAILED pf=%d csip=%04X:%08X", npdisp.longjmpnum, (UINT32)CPU_CS, (UINT32)CPU_EIP);
+			if (!npdisp.longjmpnum) {
+				CPU_AX = 0;
+				CPU_DX = 0;
+				CPU_CX = 0;
+			}
+			break;
+		}
 
 		TRACEOUT(("RealizeObject"));
 		// オブジェクト生成と破棄
-		const UINT32 retValue = npdisp_func_RealizeObject(req.parameters.RealizeObject.lpDestDevAddr, req.parameters.RealizeObject.wStyle, req.parameters.RealizeObject.lpInObjAddr, req.parameters.RealizeObject.lpOutObjAddr, req.parameters.RealizeObject.lpTextXFormAddr);
+		NPDISP_GDI_REALIZE_PENDING pending = { 0 };
+		const UINT32 retValue = npdisp_func_RealizeObject(req.parameters.RealizeObject.lpDestDevAddr, req.parameters.RealizeObject.wStyle, req.parameters.RealizeObject.lpInObjAddr, req.parameters.RealizeObject.lpOutObjAddr, req.parameters.RealizeObject.lpTextXFormAddr, &pending);
+		const SINT16 style = (SINT16)req.parameters.RealizeObject.wStyle;
+		if (style == 1 || style == -1 || style == 2 || style == -2) {
+#if NPDISP_GDI_DIAGNOSTICS
+			npdisp_finishGdiRealizeWithDiagnostics(&pending, style, req.parameters.RealizeObject.lpDestDevAddr, req.parameters.RealizeObject.lpInObjAddr, req.parameters.RealizeObject.lpOutObjAddr, req.parameters.RealizeObject.lpTextXFormAddr, retValue, retValue != 0 && !npdisp.longjmpnum, true);
+#else
+			npdisp_finishGdiRealize(&pending, retValue != 0 && !npdisp.longjmpnum);
+#endif
+		}
 
 		if (!npdisp.longjmpnum) {
 			// 戻り値
@@ -6688,6 +7000,8 @@ static void npdisp_createStockGdiObjects(void)
 	NPDISP_LBRUSH brushes[] = {
 		{ NPDISP_BRUSH_STYLE_SOLID, (SINT32)white, 0, 0 },
 		{ NPDISP_BRUSH_STYLE_SOLID, (SINT32)black, 0, 0 },
+		{ NPDISP_BRUSH_STYLE_SOLID, (SINT32)RGB(192, 192, 192), 0, 0 },
+		{ NPDISP_BRUSH_STYLE_SOLID, (SINT32)RGB(128, 128, 128), 0, 0 },
 		{ NPDISP_BRUSH_STYLE_HOLLOW, (SINT32)black, 0, 0 },
 	};
 
@@ -6740,6 +7054,7 @@ static void npdisp_releaseScreen(bool resize, bool preserveCursor) {
 		SelectObject(npdispwin.hdc, npdispwin.hOldPen);
 		SelectObject(npdispwin.hdc, npdispwin.hOldBrush);
 		if (!resize) {
+			npdisp_gdi_diag_dump("RELEASE_SCREEN");
 			for (auto it = npdispwin.pens.begin(); it != npdispwin.pens.end(); ++it) {
 				if (it->second.pen) {
 					npdisp_deselectGdiObject(it->second.pen, OBJ_PEN, GetStockObject(NULL_PEN));
@@ -6761,7 +7076,7 @@ static void npdisp_releaseScreen(bool resize, bool preserveCursor) {
 			}
 			npdispwin.bitmaps.clear();
 			npdispwin.bitmapsIdx = 1;
-			npdisp_gdi_gc_clear();
+			npdisp_gdi_diag_dump("RESET");
 
 			// DBCS用
 			for (int i = 0; i < NPDISP_FONT_CACHE_MAX; i++) {
@@ -7131,6 +7446,7 @@ void npdisp_reset(const NP2CFG* pConfig)
 	npdisp.cursorX = 0;
 	npdisp.cursorY = 0;
 	npdisp.isWin9x = 0;
+	npdisp.isWin30 = 0;
 #if defined(SUPPORT_NPDISP_W2K)
 	npdisp_w2k_reset();
 #else
@@ -7493,7 +7809,7 @@ int npdisp_sfload(STFLAGH sfh, const SFENTRY* tbl)
 	int statLen = 0;
 	int	ret = STATFLAG_SUCCESS;
 
-	npdisp_gdi_gc_clear();
+	npdisp_gdi_diag_dump("STATE_LOAD");
 
 	npdisp.gdiInfoAddr = 0;
 	npdisp.pDeviceAddr = 0;

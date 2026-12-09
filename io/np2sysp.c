@@ -347,7 +347,8 @@ static void np2sysp_getconfig(const void *arg1, long arg2) {
 			if (g_nSoundID == SOUNDID_WAVESTAR) {
 				configvalue = boardws_getirq();
 			}
-			else if (g_nSoundID == SOUNDID_PC_9801_86 ||
+			else if (g_nSoundID == SOUNDID_PC_9801_73 ||
+				g_nSoundID == SOUNDID_PC_9801_86 ||
 				g_nSoundID == SOUNDID_PC_9801_86_26K ||
 				g_nSoundID == SOUNDID_PC_9801_86_118 || 
 				g_nSoundID == SOUNDID_PC_9801_86_118_SB16 || 

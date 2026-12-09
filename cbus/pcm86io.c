@@ -46,7 +46,7 @@ void IOOUTCALL pcm86_oa460(UINT port, REG8 val)
 void IOOUTCALL pcm86_oa466(UINT port, REG8 val) {
 
 //	TRACEOUT(("86pcm out %.4x %.2x", port, val));
-	if ((val & 0xe0) == 0xa0) {
+	if ((val & 0xe0) == 0xa0 || (g_nSoundID == SOUNDID_PC_9801_73 && (val & 0xe0) == 0x80)) {
 		sound_sync();
 		g_pcm86.vol5 = (~val) & 15;
 		g_pcm86.volume = pcm86cfg.vol * g_pcm86.vol5;
@@ -70,6 +70,18 @@ void IOOUTCALL pcm86_oa468(UINT port, REG8 val) {
 #if defined(SUPPORT_MULTITHREAD)
 			pcm86cs_enter_criticalsection();
 #endif
+			// WORKAROUND: FIFOリセット後に何もデータを書かずに再生開始した場合はリセット前のデータを再生
+			if (!(g_pcm86.fifo & 0x80) && !(val & 0x80)) {
+				if (g_pcm86.realbuf > 0 && g_pcm86.virbuf > 0) {
+					g_pcm86.reset_readpos = g_pcm86.readpos;
+					g_pcm86.reset_wrtpos = g_pcm86.wrtpos;
+					g_pcm86.reset_realbuf = g_pcm86.realbuf;
+					g_pcm86.reset_virbuf = g_pcm86.virbuf;
+				}
+			}
+			else {
+				g_pcm86.reset_realbuf = 0;
+			}
 			// バッファリセット
 			g_pcm86.wrtpos = 0;
 			g_pcm86.readpos = 0;
@@ -82,6 +94,28 @@ void IOOUTCALL pcm86_oa468(UINT port, REG8 val) {
 			pcm86cs_leave_criticalsection();
 #endif
 		}
+	}
+	// WORKAROUND: FIFOリセット後に何もデータを書かずに再生開始した場合はリセット前のデータを再生
+	if ((xchgbit & 0x80) && (val & 0x80)) {
+#if defined(SUPPORT_MULTITHREAD)
+		pcm86cs_enter_criticalsection();
+#endif
+		if (g_pcm86.reset_realbuf > 0) {
+			if (!(val & 8)) {
+				g_pcm86.readpos = g_pcm86.reset_readpos;
+				g_pcm86.wrtpos = g_pcm86.reset_wrtpos;
+				g_pcm86.realbuf = g_pcm86.reset_realbuf;
+				g_pcm86.virbuf = g_pcm86.reset_virbuf;
+				if (g_pcm86.virbuf > g_pcm86.fifosize) {
+					g_pcm86.irqflag = 0;
+				}
+				g_pcm86.reqirq = 1;
+			}
+			g_pcm86.reset_realbuf = 0;
+		}
+#if defined(SUPPORT_MULTITHREAD)
+		pcm86cs_leave_criticalsection();
+#endif
 	}
 	// 割り込み消去
 	if ((!(val & 0x10)))
@@ -159,6 +193,7 @@ void IOOUTCALL pcm86_oa46c(UINT port, REG8 val) {
 #if defined(SUPPORT_MULTITHREAD)
 	pcm86cs_enter_criticalsection();
 #endif
+	g_pcm86.reset_realbuf = 0;
 #if 1
 	if (g_pcm86.virbuf < PCM86_LOGICALBUF) {
 		g_pcm86.virbuf++;
@@ -261,6 +296,12 @@ REG8 IOINPCALL pcm86_ia466(UINT port) {
 	if (g_pcm86.virbuf >= PCM86_LOGICALBUF) {			// バッファフル
 		ret |= 0x80;
 	}
+	else if ((g_pcm86.fifo & 0xc0) == 0x40) {
+		// WORKAROUND: PCM停止中のFIFO読み戻しでは完全に空になったときだけEMPTYとする
+		if (g_pcm86.virbuf == 0) {
+			ret |= 0x40;
+		}
+	}
 	else if (g_pcm86.virbuf <= g_pcm86.stepmask) {						// バッファ０ stepmask以下のときも実質空
 		ret |= 0x40;								// ちと変…
 	}
@@ -312,10 +353,83 @@ REG8 IOINPCALL pcm86_ia46a(UINT port) {
 	return(g_pcm86.dactrl);
 }
 
+static REG8 IOINPCALL pcm86_ia46c(UINT port) {
+
+	REG8 ret = 0;
+
+#if defined(SUPPORT_MULTITHREAD)
+	pcm86cs_enter_criticalsection();
+#endif
+	// PCM停止中のFIFO読み戻し
+	if ((g_pcm86.fifo & 0xc0) == 0x40) {
+		if (g_pcm86.realbuf > 0 && g_pcm86.virbuf > 0) {
+			ret = g_pcm86.buffer[g_pcm86.readpos];
+			g_pcm86.readpos = (g_pcm86.readpos + 1) & PCM86_BUFMSK;
+			g_pcm86.realbuf--;
+			g_pcm86.virbuf--;
+		}
+	}
+#if defined(SUPPORT_MULTITHREAD)
+	pcm86cs_leave_criticalsection();
+#endif
+	(void)port;
+	return ret;
+}
+
 static REG8 IOINPCALL pcm86_inpdummy(UINT port) {
 
 	(void)port;
 	return(0);
+}
+
+// for PC-9801-73
+
+static REG8 IOINPCALL pcm73_ia462(UINT port) {
+
+	(void)port;
+	return 0x08; // 常にDSP write ready
+}
+
+static void IOOUTCALL pcm73_oa462(UINT port, REG8 val) {
+
+	// 不明のため無視
+	(void)port;
+	(void)val;
+}
+
+#define PC_9801_73_CMDBUF	6 /* 6byteでコマンドには十分とする　足りなければ増やす */
+static REG8 dsp73cmdbuf[PC_9801_73_CMDBUF] = { 0 };
+static REG8 dsp73reply = 0x01; // 仕様不明なため適当
+
+static REG8 IOINPCALL pcm73_ia464(UINT port) {
+
+	REG8 ret = dsp73reply;
+	dsp73reply = 0x01; // 戻す
+
+	(void)port;
+	return ret;
+}
+
+static void IOOUTCALL pcm73_oa464(UINT port, REG8 val) {
+
+	static const REG8 pattern_echo[] = {
+		0x38, 0x08
+	};
+
+	// 先頭を消してスライドし新しい値を入れる
+	memmove(dsp73cmdbuf, dsp73cmdbuf + 1, sizeof(dsp73cmdbuf) - 1);
+	dsp73cmdbuf[sizeof(dsp73cmdbuf) - 1] = val;
+
+	// 後ろからパラメータを除く分を比較して一致するか確認
+	if (memcmp(dsp73cmdbuf + sizeof(dsp73cmdbuf) - sizeof(pattern_echo) - 1, pattern_echo, sizeof(pattern_echo)) == 0) {
+		// ECHO? 引数は1 そのまま値を返すだけ
+		if (dsp73cmdbuf[sizeof(dsp73cmdbuf) - 1] != 0) {
+			dsp73reply = dsp73cmdbuf[sizeof(dsp73cmdbuf) - 1];
+		}
+	}
+
+	(void)port;
+	(void)val;
 }
 
 // ----
@@ -326,7 +440,12 @@ static REG8 IOINPCALL pcm86_inpdummy(UINT port) {
  */
 void pcm86io_setopt(REG8 cDipSw)
 {
-	g_pcm86.soundflags = ((~cDipSw) >> 1) & 0x70;
+	if (g_nSoundID == SOUNDID_PC_9801_73) {
+		g_pcm86.soundflags = (cDipSw & 1) ? 0x20 : 0x30;
+	}
+	else {
+		g_pcm86.soundflags = ((~cDipSw) >> 1) & 0x70;
+	}
 	g_pcm86.irq = s_irqtable[(cDipSw >> 2) & 7];
 }
 
@@ -341,17 +460,27 @@ void pcm86io_bind(void) {
 	iocore_attachout(0xa46c, pcm86_oa46c);
 
 	iocore_attachinp(0xa460, pcm86_ia460);
-	iocore_attachinp(0xa462, pcm86_inpdummy);
-	iocore_attachinp(0xa464, pcm86_inpdummy);
+	if (g_nSoundID == SOUNDID_PC_9801_73) {
+		iocore_attachout(0xa462, pcm73_oa462);
+		iocore_attachout(0xa464, pcm73_oa464);
+		iocore_attachinp(0xa462, pcm73_ia462);
+		iocore_attachinp(0xa464, pcm73_ia464);
+	}
+	else {
+		iocore_attachinp(0xa462, pcm86_inpdummy);
+		iocore_attachinp(0xa464, pcm86_inpdummy);
+	}
 	iocore_attachinp(0xa466, pcm86_ia466);
 	iocore_attachinp(0xa468, pcm86_ia468);
 	iocore_attachinp(0xa46a, pcm86_ia46a);
-	iocore_attachinp(0xa46c, pcm86_inpdummy);
+	iocore_attachinp(0xa46c, pcm86_ia46c);
 	iocore_attachinp(0xa46e, pcm86_inpdummy);
 }
 
 void pcm86io_unbind(void) {
 	iocore_detachout(0xa460);
+	iocore_detachout(0xa462);
+	iocore_detachout(0xa464);
 	iocore_detachout(0xa466);
 	iocore_detachout(0xa468);
 	iocore_detachout(0xa46a);

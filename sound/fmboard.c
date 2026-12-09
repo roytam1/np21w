@@ -261,6 +261,10 @@ void fmboard_reset(const NP2CFG *pConfig, SOUNDID nSoundID)
 			board26k_reset(pConfig);
 			break;
 
+		case SOUNDID_PC_9801_73:
+			board86_reset(pConfig, TRUE);
+			break;
+
 		case SOUNDID_PC_9801_86:
 			board86_reset(pConfig, FALSE);
 			break;
@@ -397,6 +401,10 @@ void fmboard_bind(void) {
 			board26k_bind();
 			break;
 
+		case SOUNDID_PC_9801_73:
+			board86_bind();
+			break;
+
 		case SOUNDID_PC_9801_86:
 			board86_bind();
 			break;
@@ -522,6 +530,10 @@ void fmboard_unbind(void) {
 
 		case SOUNDID_PC_9801_26K:
 			board26k_unbind();
+			break;
+
+		case SOUNDID_PC_9801_73:
+			board86_unbind();
 			break;
 
 		case SOUNDID_PC_9801_86:

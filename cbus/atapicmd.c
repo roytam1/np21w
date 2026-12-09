@@ -260,8 +260,7 @@ void atapicmd_a0(IDEDRV drv) {
 	UINT8 cmd;
 
 	cmd = drv->buf[0];
-	// INQUIRYとREQUEST SENSEはメディア交換通知処理の対象外
-	if (cmd != 0x12 && cmd != 0x03 && !atapi_check_media(drv, atapi_needs_medium(cmd))) {
+	if ((cmd == 0x00 || cmd == 0x5a) && !atapi_check_media(drv, atapi_needs_medium(cmd))) {
 		return;
 	}
 	switch (cmd) {
@@ -1458,6 +1457,7 @@ static void atapi_cmd_readtoc(IDEDRV drv) {
 		}
 		//senddata(drv, (tracks * 8) + 12, leng);
 		senddata(drv, 2 + datasize, leng);
+		drv->media &= ~(IDEIO_MEDIA_REMOVED | IDEIO_MEDIA_CHANGED);
 		break;
 
 	case 1:	// multi session
@@ -1473,6 +1473,7 @@ static void atapi_cmd_readtoc(IDEDRV drv) {
 		else
 			storelba(drv->buf + 8, (UINT32)(0));
 		senddata(drv, 12, leng);
+		drv->media &= ~(IDEIO_MEDIA_REMOVED | IDEIO_MEDIA_CHANGED);
 		break;
 
 	default:

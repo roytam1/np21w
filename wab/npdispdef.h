@@ -124,6 +124,11 @@
 #define NPDISP_DDBRIDGE_CB_D3D_CLEAR2					0x0332UL
 #endif
 #define NPDISP_FUNCORDER_INT2Fh					0xff2f // èòêîÇ™Ç»Ç¢ÇÃÇ≈0xff2fÇ∆ÇµÇƒÇ®Ç≠
+#define NPDISP_FUNCORDER_GDIPATCH              0xfffb
+#define NPDISP_GDIPATCH_QUERY                 0
+#define NPDISP_GDIPATCH_APPLY                 1
+#define NPDISP_GDIPATCH_CAPABLE               0x4751
+#define NPDISP_GDIPATCH_APPLIED               0x4717
 #define NPDISP_FUNCORDER_MEMORYMAP				0xfffc // èòêîÇ™Ç»Ç¢ÇÃÇ≈0xfffcÇ∆ÇµÇƒÇ®Ç≠
 #define NPDISP_FUNCORDER_WEP					0xffff // èòêîÇ™Ç»Ç¢ÇÃÇ≈0xffffÇ∆ÇµÇƒÇ®Ç≠
 // à»ç~ Win9xóp
@@ -297,7 +302,8 @@ extern "C" {
 				UINT16 width;
 				UINT16 height;
 				UINT16 bpp;
-				UINT16 isWin9x;
+				UINT8  isWin9x;
+				UINT8  isWin30;
 				UINT32 bmpinfoAddr;
 				UINT32 beginAccessAddr;
 				UINT32 endAccessAddr;
@@ -317,6 +323,16 @@ extern "C" {
 				UINT32 d3dGlobalDriverDataAddr;
 				UINT32 d3dHalCallbacksAddr;
 			} init;
+			struct
+			{
+				UINT32 deleteObjectAddr;
+				UINT32 createPatternBrushAddr;
+                UINT32 notifySlotAddr;
+                UINT16 diagnosticValue;
+                UINT16 diagnosticInstance;
+                UINT16 diagnosticModule;
+                UINT16 diagnosticLoadedModule;
+			} gdiPatch;
 			struct
 			{
 				UINT32 lpRetValueAddr;

@@ -45,6 +45,7 @@ extern UINT16 npdisp_palette_transTbl[256];
 extern "C" {
 #endif
 	void npdisp_palette_makeTable();
+	void npdisp_palette_setStaticGray(bool isWin30);
 
 	int npdisp_FindNearest2(UINT8 r, UINT8 g, UINT8 b);
 	int npdisp_FindNearest16(UINT8 r, UINT8 g, UINT8 b);

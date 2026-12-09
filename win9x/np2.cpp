@@ -1669,6 +1669,11 @@ static void OnCommand(HWND hWnd, WPARAM wParam)
 			update |= SYS_UPDATECFG | SYS_UPDATESBOARD;
 			break;
 
+		case IDM_PC9801_73:
+			np2cfg.SOUND_SW = SOUNDID_PC_9801_73;
+			update |= SYS_UPDATECFG | SYS_UPDATESBOARD;
+			break;
+
 		case IDM_PC9801_86:
 			np2cfg.SOUND_SW = 0x04;
 			update |= SYS_UPDATECFG | SYS_UPDATESBOARD;

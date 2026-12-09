@@ -19,7 +19,6 @@ extern "C" {
 	int npdisp_memory_getTotalWriteSize();
 	UINT32 npdisp_memory_getLastEIP();
 	int npdisp_memory_getLinearAddress(UINT32 lpAddr, UINT32 *linearAddr);
-	int npdisp_memory_isValidFarPointer(UINT32 lpAddr, int size);
 
 	int npdisp_preloadAndReadMemoryWith32Offset(void* dst, UINT16 selector, UINT32 offset, int size);
 	int npdisp_preloadAndReadMemory(void* dst, UINT32 lpAddr, int size);
@@ -27,6 +26,13 @@ extern "C" {
 	int npdisp_preloadMemory(UINT32 lpAddr, int size);
 	int npdisp_readMemoryWith32Offset(void* dst, UINT16 selector, UINT32 offset, int size);
 	int npdisp_readMemory(void* dst, UINT32 lpAddr, int size);
+#if defined(CPUCORE_IA32) && (defined(SUPPORT_NPDISP_W2K) || (!defined(SUPPORT_IA32_HAXM) && !defined(SUPPORT_IA32_WHPX)))
+	// CPU例外や命令再実行キャッシュを介さず、通常RAMへアクセスする。
+	// touch=falseならページテーブルのA/Dビットを変更しない。
+	// ignoreWriteProtect=trueならCR0.WPによる書き込み保護を無視する。
+	UINT8* npdisp_ram_linearPage(UINT32 addr, bool write, bool touch = true, bool ignoreWriteProtect = false);
+	int npdisp_ram_transferLinearMemory(UINT32 addr, void* buffer, UINT32 size, bool write);
+#endif
 #if defined(SUPPORT_NPDISP_W2K) && defined(CPUCORE_IA32)
 	int npdisp_w2k_checkLinearRows(UINT32 addr, SINT32 stride, UINT32 rowBytes, UINT32 rows, int write);
 	int npdisp_w2k_readLinearRam(UINT32 addr, void *dst, UINT32 size);
@@ -37,6 +43,7 @@ extern "C" {
 	int npdisp_writeLinearMemory(void* src, UINT32 linearAddr, int size);
 	int npdisp_writeMemoryWith32Offset(void* src, UINT16 selector, UINT32 offset, int size);
 	int npdisp_writeMemory(void* src, UINT32 lpAddr, int size);
+	int npdisp_writeMemoryReplay(void* src, UINT32 lpAddr, int size);
 
 	UINT8 npdisp_readMemory8With32Offset(UINT16 selector, UINT32 offset);
 	UINT8 npdisp_readMemory8(UINT32 lpAddr);

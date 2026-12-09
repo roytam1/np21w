@@ -63,6 +63,14 @@ NPDISP_RGB3 npdisp_palette_gray256[256] = { 0 };
 
 UINT16 npdisp_palette_transTbl[256] = { 0 };
 
+// Win3.0は256色の固定グレー2色の順序が何故か逆
+void npdisp_palette_setStaticGray(bool isWin30)
+{
+	NPDISP_RGB3* p256 = npdisp_palette_rgb256;
+	p256[7].r = p256[7].g = p256[7].b = isWin30 ? 0x80 : 0xc0;
+	p256[248].r = p256[248].g = p256[248].b = isWin30 ? 0xc0 : 0x80;
+}
+
 void npdisp_palette_makeTable()
 {
 	NPDISP_RGB3* p256 = npdisp_palette_rgb256;
@@ -75,13 +83,13 @@ void npdisp_palette_makeTable()
 	p256[4].r = 0x00; p256[4].g = 0x00; p256[4].b = 0x80;
 	p256[5].r = 0x80; p256[5].g = 0x00; p256[5].b = 0x80;
 	p256[6].r = 0x00; p256[6].g = 0x80; p256[6].b = 0x80;
-	p256[7].r = 0xc0; p256[7].g = 0xc0; p256[7].b = 0xc0;
+	// p256[7].r = 0xc0; p256[7].g = 0xc0; p256[7].b = 0xc0; npdisp_palette_setStaticGrayでセット
 	p256[8].r = 0xc0; p256[8].g = 0xdc; p256[8].b = 0xc0;
 	p256[9].r = 0xa6; p256[9].g = 0xca; p256[9].b = 0xf0;
 
 	p256[246].r = 0xff; p256[246].g = 0xfb; p256[246].b = 0xf0;
 	p256[247].r = 0xa0; p256[247].g = 0xa0; p256[247].b = 0xa4;
-	p256[248].r = 0x80; p256[248].g = 0x80; p256[248].b = 0x80;
+	// p256[248].r = 0x80; p256[248].g = 0x80; p256[248].b = 0x80; npdisp_palette_setStaticGrayでセット
 	p256[249].r = 0xff; p256[249].g = 0x00; p256[249].b = 0x00;
 	p256[250].r = 0x00; p256[250].g = 0xff; p256[250].b = 0x00;
 	p256[251].r = 0xff; p256[251].g = 0xff; p256[251].b = 0x00;
@@ -90,9 +98,7 @@ void npdisp_palette_makeTable()
 	p256[254].r = 0x00; p256[254].g = 0xff; p256[254].b = 0xff;
 	p256[255].r = 0xff; p256[255].g = 0xff; p256[255].b = 0xff;
 
-	// Win 3.0は以下のように入れ替わるらしい
-	//p256[7].r = 0x80; p256[7].g = 0x80; p256[7].b = 0x80;
-	//p256[248].r = 0xc0; p256[248].g = 0xc0; p256[248].b = 0xc0;
+	npdisp_palette_setStaticGray(false);
 
 	// とりあえずカラーキューブで埋める
 	int index = 10;

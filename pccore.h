@@ -45,6 +45,7 @@ enum tagSoundId
 	SOUNDID_NONE				= 0,		/*!< No boards */
 	SOUNDID_PC_9801_14			= 0x01,		/*!< PC-9801-14 */ 
 	SOUNDID_PC_9801_26K			= 0x02,		/*!< PC-9801-26K */ 
+	SOUNDID_PC_9801_73			= 0x0c,		/*!< PC-9801-73 */
 	SOUNDID_PC_9801_86			= 0x04,		/*!< PC-9801-86 */ 
 	SOUNDID_PC_9801_86_26K		= 0x06,		/*!< PC-9801-86 + 26K */ 
 	SOUNDID_PC_9801_118			= 0x08,		/*!< PC-9801-118 */

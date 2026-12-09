@@ -9,6 +9,7 @@
 
 #include	<map>
 #include	<vector>
+#include	<stdio.h>
 
 #include	"pccore.h"
 #include	"cpucore.h"
@@ -67,22 +68,6 @@ static void trace_fmt_exDIBE(const char* fmt, ...)
 #define	TRACEOUTDIBE(s)	trace_fmt_exDIBE s
 #else
 #define	TRACEOUTDIBE(s)	(void)s
-#endif	/* 1 */
-
-#if 0
-static void trace_fmt_exF(const char* fmt, ...)
-{
-	char stmp[2048];
-	va_list ap;
-	va_start(ap, fmt);
-	vsprintf(stmp, fmt, ap);
-	strcat(stmp, "\n");
-	va_end(ap);
-	OutputDebugStringA(stmp);
-}
-#define	TRACEOUT10(s)	trace_fmt_exF s
-#else
-#define	TRACEOUT10(s)	(void)s
 #endif	/* 1 */
 
 #if 0
@@ -257,7 +242,12 @@ static UINT32 selector_to_linear(UINT16 selector, UINT32 offset, UINT32 *lplAddr
 	memset(&sel, 0, sizeof(sel));
 
 	// セレクタを読み取り
-	rv = parse_selector(&sel, selector);
+	if (npdisp.longjmpnum) return 0;
+	memcpy(npdisp_jmpbuf_bak, exec_1step_jmpbuf, sizeof(exec_1step_jmpbuf));
+	npdisp.longjmpnum = sigsetjmp(exec_1step_jmpbuf, 1);
+	if (!npdisp.longjmpnum) rv = parse_selector(&sel, selector);
+	memcpy(exec_1step_jmpbuf, npdisp_jmpbuf_bak, sizeof(exec_1step_jmpbuf));
+	if (npdisp.longjmpnum) return 0;
 	if (rv == 0) {
 		// OK
 		npdisp_selector_cache = selector;
@@ -281,40 +271,6 @@ int npdisp_memory_getLinearAddress(UINT32 lpAddr, UINT32 *linearAddr)
 	offset = (UINT16)(lpAddr & 0xffff);
 	if (!selector) return 0;
 	return selector_to_linear(selector, offset, linearAddr) ? 1 : 0;
-}
-
-// Win16 far pointerが有効か確認
-int npdisp_memory_isValidFarPointer(UINT32 lpAddr, int size)
-{
-	selector_t sel;
-	UINT16 selector;
-	UINT32 offset;
-	UINT32 endOffset;
-	UINT32 maxOffset;
-
-	if (!lpAddr || size <= 0) return 0;
-	selector = (UINT16)(lpAddr >> 16);
-	offset = lpAddr & 0xffff;
-	if (!selector) return 0;
-
-	memset(&sel, 0, sizeof(sel));
-	if (parse_selector(&sel, selector) != 0) return 0;
-	if (!SEG_IS_VALID(&sel.desc) || SEG_IS_SYSTEM(&sel.desc)) return 0;
-	if (!(SEG_IS_DATA(&sel.desc) || (SEG_IS_CODE(&sel.desc) && SEG_IS_READABLE_CODE(&sel.desc)))) return 0;
-
-	endOffset = offset + (UINT32)size - 1;
-	if (endOffset < offset) return 0;
-	maxOffset = SEG_IS_32BIT(&sel.desc) ? 0xffffffffUL : 0xffffUL;
-	if (endOffset > maxOffset) return 0;
-
-	if (SEG_IS_DATA(&sel.desc) && SEG_IS_EXPANDDOWN_DATA(&sel.desc)) {
-		if (offset <= sel.desc.u.seg.limit) return 0;
-	}
-	else {
-		if (endOffset > sel.desc.u.seg.limit) return 0;
-	}
-
-	return 1;
 }
 
 /// <summary>
@@ -466,7 +422,7 @@ static int npdisp_readLMemory(UINT32 vaddr, void* buffer, UINT32 size)
 /// <param name="buffer">書き込むデータ</param>
 /// <param name="size">読み取りサイズ</param>
 /// <returns>成功は0以外、ページフォールトが発生した場合は0を返す</returns>
-static int npdisp_writeLMemory(UINT32 vaddr, void* buffer, UINT32 size)
+static int npdisp_writeLMemory(UINT32 vaddr, void* buffer, UINT32 size, bool rewrite = false)
 {
 	UINT32 writeaddr = vaddr;
 	UINT32 writesize = size;
@@ -476,7 +432,7 @@ static int npdisp_writeLMemory(UINT32 vaddr, void* buffer, UINT32 size)
 	npdisp.longjmpnum = sigsetjmp(exec_1step_jmpbuf, 1); // 新しい位置にセット
 	if (npdisp.longjmpnum == 0) {
 		// 既に書き込み済みの範囲ならスキップ
-		UINT32 wnsize = npdisp_current_memcache->npdisp_memwrite_bufwpos - npdisp_current_memcache->npdisp_memwrite_curpos;
+		UINT32 wnsize = rewrite ? 0 : npdisp_current_memcache->npdisp_memwrite_bufwpos - npdisp_current_memcache->npdisp_memwrite_curpos;
 		if (wnsize >= size) {
 			// 全部書き込み済み
 			npdisp_current_memcache->npdisp_memwrite_curpos += size;
@@ -493,8 +449,13 @@ static int npdisp_writeLMemory(UINT32 vaddr, void* buffer, UINT32 size)
 				UINT32 inPageSize = CPU_PAGE_SIZE - (writeaddr & CPU_PAGE_MASK);
 				inPageSize = min(inPageSize, writesize);
 				cpu_lmemorywrites(writeaddr, writeptr, inPageSize, CPU_PAGE_WRITE_DATA | CPU_MODE_SUPERVISER);
-				npdisp_current_memcache->npdisp_memwrite_bufwpos += inPageSize;
 				npdisp_current_memcache->npdisp_memwrite_curpos += inPageSize;
+				if (rewrite) {
+					npdisp_current_memcache->npdisp_memwrite_bufwpos = max(npdisp_current_memcache->npdisp_memwrite_bufwpos, npdisp_current_memcache->npdisp_memwrite_curpos);
+				}
+				else {
+					npdisp_current_memcache->npdisp_memwrite_bufwpos += inPageSize;
+				}
 				writesize -= inPageSize;
 				writeptr += inPageSize;
 				writeaddr += inPageSize;
@@ -627,10 +588,10 @@ int npdisp_readMemory(void* dst, UINT32 lpAddr, int size)
 	}
 	return 0;
 }
-#if defined(SUPPORT_NPDISP_W2K) && defined(CPUCORE_IA32)
+#if defined(CPUCORE_IA32) && (defined(SUPPORT_NPDISP_W2K) || (!defined(SUPPORT_IA32_HAXM) && !defined(SUPPORT_IA32_WHPX)))
 // HOSTCALL buffers are accessed outside guest instruction execution. Do not
 // inject a CPU exception or use the Win9x instruction-replay cache here.
-static UINT8* npdisp_w2k_ramEntry(UINT32 addr)
+static UINT8* npdisp_ram_entry(UINT32 addr)
 {
 	addr &= CPU_ADRSMASK;
 	// Conventional RAM and HMA use the main memory array, not CPU_EXTMEMBASE.
@@ -642,7 +603,7 @@ static UINT8* npdisp_w2k_ramEntry(UINT32 addr)
 	return page ? page + (addr & CPU_PAGE_MASK) : NULL;
 }
 
-static UINT8* npdisp_w2k_linearPage(UINT32 addr, bool write, bool touch = true)
+UINT8* npdisp_ram_linearPage(UINT32 addr, bool write, bool touch, bool ignoreWriteProtect)
 {
 	UINT32 physical = addr;
 	UINT8* pdePtr = NULL;
@@ -655,39 +616,39 @@ static UINT8* npdisp_w2k_linearPage(UINT32 addr, bool write, bool touch = true)
 	if (CPU_STAT_PAGING) {
 		// The existing IA-32 core uses non-PAE page tables.
 		if (CPU_CR4 & CPU_CR4_PAE) return NULL;
-		pdePtr = npdisp_w2k_ramEntry((CPU_CR3 & CPU_CR3_PD_MASK) + ((addr >> 20) & 0xffcU));
+		pdePtr = npdisp_ram_entry((CPU_CR3 & CPU_CR3_PD_MASK) + ((addr >> 20) & 0xffcU));
 		if (!pdePtr) return NULL;
 		pde = LOADINTELDWORD(pdePtr);
 		if (!(pde & CPU_PDE_PRESENT)) return NULL;
 		if ((CPU_CR4 & CPU_CR4_PSE) && (pde & CPU_PDE_PAGE_SIZE)) {
 			if (pde & 0x003fe000UL) return NULL; // unsupported reserved/PSE-36 address bits
-			if (write && (CPU_CR0 & CPU_CR0_WP) && !(pde & CPU_PDE_WRITABLE)) return NULL;
+			if (write && !ignoreWriteProtect && (CPU_CR0 & CPU_CR0_WP) && !(pde & CPU_PDE_WRITABLE)) return NULL;
 			physical = (pde & CPU_PDE_4M_BASEADDR_MASK) | (addr & 0x003fffffUL);
 			if (write) pdeBits |= CPU_PDE_DIRTY;
 		} else {
 			if (pde & CPU_PDE_PAGE_SIZE) return NULL;
-			ptePtr = npdisp_w2k_ramEntry((pde & CPU_PDE_BASEADDR_MASK) + ((addr >> 10) & 0xffcU));
+			ptePtr = npdisp_ram_entry((pde & CPU_PDE_BASEADDR_MASK) + ((addr >> 10) & 0xffcU));
 			if (!ptePtr) return NULL;
 			pte = LOADINTELDWORD(ptePtr);
 			if (!(pte & CPU_PTE_PRESENT)) return NULL;
-			if (write && (CPU_CR0 & CPU_CR0_WP) && !(pde & pte & CPU_PTE_WRITABLE)) return NULL;
+			if (write && !ignoreWriteProtect && (CPU_CR0 & CPU_CR0_WP) && !(pde & pte & CPU_PTE_WRITABLE)) return NULL;
 			physical = (pte & CPU_PTE_BASEADDR_MASK) | (addr & CPU_PAGE_MASK);
 		}
 	}
-	page = npdisp_w2k_ramEntry(physical);
+	page = npdisp_ram_entry(physical);
 	if (!page) return NULL;
 	if (touch && pdePtr && (pde & pdeBits) != pdeBits) STOREINTELDWORD(pdePtr, pde | pdeBits);
 	if (touch && ptePtr && (pte & pteBits) != pteBits) STOREINTELDWORD(ptePtr, pte | pteBits);
 	return page;
 }
 
-static int npdisp_w2k_transferLinearMemory(UINT32 addr, void* buffer, UINT32 size, bool write)
+int npdisp_ram_transferLinearMemory(UINT32 addr, void* buffer, UINT32 size, bool write)
 {
 	UINT8* bytes = (UINT8*)buffer;
 	if ((UINT64)addr + size > 0x100000000ULL) return 0;
 	while (size) {
 		UINT32 chunk = min(size, (UINT32)(CPU_PAGE_SIZE - (addr & CPU_PAGE_MASK)));
-		UINT8* guest = npdisp_w2k_linearPage(addr, write);
+		UINT8* guest = npdisp_ram_linearPage(addr, write);
 		if (!guest) return 0;
 		if (write) memcpy(guest, bytes, chunk);
 		else memcpy(bytes, guest, chunk);
@@ -698,6 +659,9 @@ static int npdisp_w2k_transferLinearMemory(UINT32 addr, void* buffer, UINT32 siz
 	return 1;
 }
 
+#endif
+
+#if defined(SUPPORT_NPDISP_W2K) && defined(CPUCORE_IA32)
 // Validate the actual pages without copying pixels or invoking CPU exceptions.
 // Rows may be bottom-up or have padding which must not be accessed.
 int npdisp_w2k_checkLinearRows(UINT32 addr, SINT32 stride, UINT32 rowBytes, UINT32 rows, int write)
@@ -711,7 +675,7 @@ int npdisp_w2k_checkLinearRows(UINT32 addr, SINT32 stride, UINT32 rowBytes, UINT
 		UINT64 end = (UINT64)start + rowBytes;
 		for (UINT64 p = (UINT64)start & ~((UINT64)CPU_PAGE_MASK); p < end; p += CPU_PAGE_SIZE) {
 			if (!havePage || lastPage != (UINT32)p) {
-				if (!npdisp_w2k_linearPage((UINT32)p, write != 0, false)) return 0;
+				if (!npdisp_ram_linearPage((UINT32)p, write != 0, false)) return 0;
 				lastPage = (UINT32)p;
 				havePage = true;
 			}
@@ -722,7 +686,7 @@ int npdisp_w2k_checkLinearRows(UINT32 addr, SINT32 stride, UINT32 rowBytes, UINT
 
 int npdisp_w2k_readLinearRam(UINT32 addr, void *dst, UINT32 size)
 {
-	return addr && dst && size && npdisp_w2k_transferLinearMemory(addr, dst, size, false);
+	return addr && dst && size && npdisp_ram_transferLinearMemory(addr, dst, size, false);
 }
 
 int npdisp_w2k_readLinearRows(UINT32 addr, SINT32 stride, void *dst, UINT32 dstStride, UINT32 rowBytes, UINT32 rows)
@@ -742,7 +706,7 @@ int npdisp_w2k_readLinearRows(UINT32 addr, SINT32 stride, void *dst, UINT32 dstS
 			UINT32 offset = linear & CPU_PAGE_MASK;
 			UINT32 chunk = min(remain, (UINT32)(CPU_PAGE_SIZE - offset));
 			if (!page || lastPage != base) {
-				page = npdisp_w2k_linearPage(base, false);
+				page = npdisp_ram_linearPage(base, false);
 				if (!page) return 0;
 				lastPage = base;
 			}
@@ -759,7 +723,7 @@ int npdisp_w2k_writeLinearRam(UINT32 addr, const void *src, UINT32 size)
 {
 	// Do not partially overwrite a response if a later page is absent.
 	return src && npdisp_w2k_checkLinearRows(addr, 0, size, 1, 1) &&
-		npdisp_w2k_transferLinearMemory(addr, (void *)src, size, true);
+		npdisp_ram_transferLinearMemory(addr, (void *)src, size, true);
 }
 
 #endif
@@ -825,6 +789,14 @@ int npdisp_writeMemory(void* src, UINT32 lpAddr, int size)
 		return npdisp_writeLMemory(linearAddr, src, size);
 	}
 	return 0;
+}
+// 再実行時にキーなどが変わる可能性がある出力は書き込み済み範囲も更新する
+int npdisp_writeMemoryReplay(void* src, UINT32 lpAddr, int size)
+{
+	if (!src || !(lpAddr >> 16) || size <= 0 || npdisp.longjmpnum) return 0;
+	UINT32 linearAddr;
+	if (!selector_to_linear((UINT16)(lpAddr >> 16), lpAddr & 0xffff, &linearAddr)) return 0;
+	return npdisp_writeLMemory(linearAddr, src, size, true);
 }
 UINT8 npdisp_readMemory8With32Offset(UINT16 selector, UINT32 offset)
 {
@@ -942,20 +914,21 @@ bool npdisp_isSpecialDDB(NPDISP_PBITMAP_EXT* bmp) {
 
 UINT32 npdisp_readPBitmap(NPDISP_PBITMAP_EXT *bmp, UINT32 lpAddr, bool useSelected)
 {
-	UINT16 type = npdisp_readMemory16(lpAddr);
+	UINT16 type;
+	if (!npdisp_readMemory(&type, lpAddr, sizeof(type))) return 0;
 	if (type == NPDISP_DEVTYPE_DDB) {
-		npdisp_readMemory(bmp, lpAddr, sizeof(NPDISP_PBITMAP_EXT));
+		if (!npdisp_readMemory(bmp, lpAddr, sizeof(NPDISP_PBITMAP_EXT))) return 0;
 	}
 	else if (type == NPDISP_DEVTYPE_DIBENG) {
 		// 必要情報はNPDISP_PBITMAP_EXTの範囲に収まるので、その範囲で読む
-		npdisp_readMemory(bmp, lpAddr, sizeof(NPDISP_PBITMAP_EXT));
+		if (!npdisp_readMemory(bmp, lpAddr, sizeof(NPDISP_PBITMAP_EXT))) return 0;
 	}
 	else if (type == 0) {
 		// メモリビットマップ or 特殊DDB
-		npdisp_readMemory(bmp, lpAddr, sizeof(NPDISP_PBITMAP));
+		if (!npdisp_readMemory(bmp, lpAddr, sizeof(NPDISP_PBITMAP))) return 0;
 		if (npdisp_isSpecialDDB(bmp)) {
 			// 特殊DDBの場合、後ろに画素データが格納されている
-			npdisp_readMemory((UINT8*)bmp + sizeof(NPDISP_PBITMAP), lpAddr + sizeof(NPDISP_PBITMAP), sizeof(NPDISP_PBITMAP_EXT) - sizeof(NPDISP_PBITMAP));
+			if (!npdisp_readMemory((UINT8*)bmp + sizeof(NPDISP_PBITMAP), lpAddr + sizeof(NPDISP_PBITMAP), sizeof(NPDISP_PBITMAP_EXT) - sizeof(NPDISP_PBITMAP))) return 0;
 			const NPDISP_DIBENGINE* dibe = (const NPDISP_DIBENGINE*)bmp;
 			const UINT32 bitsAddr = ((UINT32)dibe->deBitsSelector << 16) | (dibe->deBitsOffset & 0xffff);
 			bmp->bmType = NPDISP_DEVTYPE_DDB; // 通常DDBとして見せる
@@ -966,7 +939,7 @@ UINT32 npdisp_readPBitmap(NPDISP_PBITMAP_EXT *bmp, UINT32 lpAddr, bool useSelect
 		}
 	}
 	else {
-		npdisp_readMemory(bmp, lpAddr, sizeof(NPDISP_PBITMAP));
+		if (!npdisp_readMemory(bmp, lpAddr, sizeof(NPDISP_PBITMAP))) return 0;
 		bmp->ddbmpKey = 0;
 	}
 	return npdisp.longjmpnum == 0;
@@ -1005,7 +978,7 @@ void npdisp_PreloadBitmapFromPBITMAP(NPDISP_PBITMAP_EXT* srcPBmp, int dcIdx, int
 			const int ddbWidth = srcPBmp->bmWidth;
 			const int ddbHeight = (srcPBmp->bmHeight >= 0) ? srcPBmp->bmHeight : -srcPBmp->bmHeight;
 			const int ddbSize = ddbWidth * ddbHeight * srcPBmp->bmBitsPixel / 8;
-			npdisp_preloadMemory(srcPBmp->bmBitsAddr, ddbSize);
+			if (!npdisp_preloadMemory(srcPBmp->bmBitsAddr, ddbSize)) return;
 		}
 		return;
 	}
@@ -1023,7 +996,7 @@ void npdisp_PreloadBitmapFromPBITMAP(NPDISP_PBITMAP_EXT* srcPBmp, int dcIdx, int
 		BITMAPINFOHEADER biHeader;
 		UINT16 sel = (dibe->deBitmapInfoAddr >> 16) & 0xffff;
 		UINT32 ofs = dibe->deBitmapInfoAddr & 0xffff;
-		npdisp_preloadAndReadMemoryWith32Offset(&biHeader, sel, ofs, sizeof(BITMAPINFOHEADER));
+		if (!npdisp_preloadAndReadMemoryWith32Offset(&biHeader, sel, ofs, sizeof(BITMAPINFOHEADER))) return;
 		if (biHeader.biBitCount <= 8) {
 			// パレット
 			if (biHeader.biClrUsed != 0) {
@@ -1045,7 +1018,7 @@ void npdisp_PreloadBitmapFromPBITMAP(NPDISP_PBITMAP_EXT* srcPBmp, int dcIdx, int
 		bmBitsAddrSel = dibe->deBitsSelector;
 		bmBitsAddrOfs = dibe->deBitsOffset;
 		if (lpbiLen > sizeof(BITMAPINFOHEADER)) {
-			npdisp_preloadMemoryWith32Offset(sel, ofs + sizeof(BITMAPINFOHEADER), lpbiLen - sizeof(BITMAPINFOHEADER));
+			if (!npdisp_preloadMemoryWith32Offset(sel, ofs + sizeof(BITMAPINFOHEADER), lpbiLen - sizeof(BITMAPINFOHEADER))) return;
 		}
 	}
 	if ((bmBitsAddrSel == 0 && bmBitsAddrOfs == 0)) {
@@ -1091,7 +1064,7 @@ void npdisp_PreloadBitmapFromPBITMAP(NPDISP_PBITMAP_EXT* srcPBmp, int dcIdx, int
 				int copyEndLine = endLine < segmentEndLine ? endLine : segmentEndLine;
 				UINT32 srcOfs = ofs + srcstride * (copyBeginLine - j);
 				for (i = copyBeginLine; i < copyEndLine; i++) {
-					npdisp_preloadMemoryWith32Offset(seg, srcOfs + beginXbyte, (endXbyte - beginXbyte));
+					if (!npdisp_preloadMemoryWith32Offset(seg, srcOfs + beginXbyte, (endXbyte - beginXbyte))) return;
 					srcOfs += srcstride;
 				}
 				seg += srcPBmp->bmSegmentIndex;
@@ -1104,14 +1077,14 @@ void npdisp_PreloadBitmapFromPBITMAP(NPDISP_PBITMAP_EXT* srcPBmp, int dcIdx, int
 			if (dststride == srcstride && beginX == 0 && copyWidth == srcPBmp->bmWidth) {
 				// アライメントが一致しているので一括転送可能
 				UINT32 srcOfs = ofs + srcstride * beginLine;
-				npdisp_preloadMemoryWith32Offset(seg, srcOfs, srcstride * numLines);
+				if (!npdisp_preloadMemoryWith32Offset(seg, srcOfs, srcstride * numLines)) return;
 			}
 			else {
 				// アライメント合わせのために1ラインずつ転送
 				UINT32 srcOfs = ofs;
 				srcOfs += srcstride * beginLine;
 				for (i = beginLine; i < endLine; i++) {
-					npdisp_preloadMemoryWith32Offset(seg, srcOfs + beginXbyte, (endXbyte - beginXbyte));
+					if (!npdisp_preloadMemoryWith32Offset(seg, srcOfs + beginXbyte, (endXbyte - beginXbyte))) return;
 					srcOfs += srcstride;
 				}
 			}
@@ -1140,16 +1113,24 @@ int npdisp_MakeBitmapFromPBITMAP(NPDISP_PBITMAP_EXT* srcPBmp, NPDISP_WINDOWS_BMP
 					const int ddbWidth = srcPBmp->bmWidth;
 					const int ddbHeight = (srcPBmp->bmHeight >= 0) ? srcPBmp->bmHeight : -srcPBmp->bmHeight;
 					const int ddbSize = ddbWidth * ddbHeight * srcPBmp->bmBitsPixel / 8;
-					if (!npdisp_readMemory(value.bmphdc.pBits, srcPBmp->bmBitsAddr, ddbSize)) return 0;
+					if (ddbSize <= 0) return 0;
+					UINT8 bitBuf[64];
+					UINT8* bits = ddbSize <= sizeof(bitBuf) ? bitBuf : (UINT8*)malloc(ddbSize);
+					if (!bits) return 0;
+					bool readOk = npdisp_readMemory(bits, srcPBmp->bmBitsAddr, ddbSize) != 0;
+					if (readOk) memcpy(value.bmphdc.pBits, bits, ddbSize);
+					if (bits != bitBuf) free(bits);
+					if (!readOk) return 0;
 				}
 				*bmpHDC = value.bmphdc;
 				bmpHDC->hdc = npdispwin.hdcCache[dcIdx];
 				bmpHDC->hOldBmp = SelectObject(bmpHDC->hdc, bmpHDC->hBmp);
-				//TRACEOUT10(("RES: %04x %04x %08x", srcPBmp->reserved1, srcPBmp->reserved2, srcPBmp->bmBitsAddr));
+				//TRACEOUTF(("RES: %04x %04x %08x", srcPBmp->reserved1, srcPBmp->reserved2, srcPBmp->bmBitsAddr));
 				if (bmpHDC->hOldBmp == NULL) {
 					// 他が選択済み
+					bmpHDC->hdc = NULL;
 					for (int i = 0; i < NELEMENTS(npdispwin.hdcCache); i++) {
-						if (GetCurrentObject(npdispwin.hdcCache[0], OBJ_BITMAP) == bmpHDC->hBmp) {
+						if (GetCurrentObject(npdispwin.hdcCache[i], OBJ_BITMAP) == bmpHDC->hBmp) {
 							bmpHDC->hdc = npdispwin.hdcCache[i];
 							break;
 						}
@@ -1181,6 +1162,7 @@ int npdisp_MakeBitmapFromPBITMAP(NPDISP_PBITMAP_EXT* srcPBmp, NPDISP_WINDOWS_BMP
 						}
 					}
 				}
+				if (!bmpHDC->hdc) return 0;
 				SetBkColor(bmpHDC->hdc, 0xffffff);
 				SetTextColor(bmpHDC->hdc, 0x000000);
 				bmpHDC->isDevMemBmp = 1;
@@ -1211,7 +1193,7 @@ int npdisp_MakeBitmapFromPBITMAP(NPDISP_PBITMAP_EXT* srcPBmp, NPDISP_WINDOWS_BMP
 		NPDISP_DIBENGINE* dibe = (NPDISP_DIBENGINE*)srcPBmp;
 		UINT16 sel = (dibe->deBitmapInfoAddr >> 16) & 0xffff;
 		UINT32 ofs = dibe->deBitmapInfoAddr & 0xffff;
-		npdisp_readMemoryWith32Offset(&biHeader, sel, ofs, sizeof(BITMAPINFOHEADER));
+		if (!npdisp_readMemoryWith32Offset(&biHeader, sel, ofs, sizeof(BITMAPINFOHEADER))) return 0;
 		if (biHeader.biBitCount <= 8) {
 			// パレット
 			if (biHeader.biClrUsed != 0) {
@@ -1233,12 +1215,16 @@ int npdisp_MakeBitmapFromPBITMAP(NPDISP_PBITMAP_EXT* srcPBmp, NPDISP_WINDOWS_BMP
 		bmBitsAddrOfs = dibe->deBitsOffset;
 		srcstride = dibe->deDeltaScan;
 		lpbi = (BITMAPINFO*)malloc(lpbiLen);
+		if (!lpbi) return 0;
 		lpbi->bmiHeader = biHeader;
 		if (npdisp.usePalette) {
 			npdisp.usePalette = npdisp.usePalette;
 		}
 		if (lpbiLen > sizeof(BITMAPINFOHEADER)) {
-			npdisp_readMemoryWith32Offset(&(lpbi->bmiColors), sel, ofs + sizeof(BITMAPINFOHEADER), lpbiLen - sizeof(BITMAPINFOHEADER));
+			if (!npdisp_readMemoryWith32Offset(&(lpbi->bmiColors), sel, ofs + sizeof(BITMAPINFOHEADER), lpbiLen - sizeof(BITMAPINFOHEADER))) {
+				free(lpbi);
+				return 0;
+			}
 		}
 		TRACEOUTDIBE(("Read DIBE w=%d h=%d, bpp=%d", biHeader.biWidth, biHeader.biHeight, biHeader.biBitCount));
 	}
@@ -1357,6 +1343,7 @@ int npdisp_MakeBitmapFromPBITMAP(NPDISP_PBITMAP_EXT* srcPBmp, NPDISP_WINDOWS_BMP
 					copyWidth = 0;
 				}
 
+				bool readOK = true;
 				if ((bmBitsAddrSel != 0 || bmBitsAddrOfs != 0) && numLines > 0) {
 					int endLine = beginLine + numLines;
 					int endX = beginX + copyWidth;
@@ -1378,7 +1365,7 @@ int npdisp_MakeBitmapFromPBITMAP(NPDISP_PBITMAP_EXT* srcPBmp, NPDISP_WINDOWS_BMP
 							UINT32 srcOfs = ofs + srcstride * (copyBeginLine - j);
 							char* dstPtr = (char*)(bmpHDC->pBits) + bmpHDC->stride * copyBeginLine;
 							for (i = copyBeginLine; i < copyEndLine; i++) {
-								npdisp_readMemoryWith32Offset(dstPtr + beginXbyte, seg, srcOfs + beginXbyte, (endXbyte - beginXbyte));
+								if (!npdisp_readMemoryWith32Offset(dstPtr + beginXbyte, seg, srcOfs + beginXbyte, (endXbyte - beginXbyte))) readOK = false;
 								srcOfs += srcstride;
 								dstPtr += bmpHDC->stride;
 							}
@@ -1394,7 +1381,7 @@ int npdisp_MakeBitmapFromPBITMAP(NPDISP_PBITMAP_EXT* srcPBmp, NPDISP_WINDOWS_BMP
 							char* dstPtr = (char*)(bmpHDC->pBits);
 							UINT16 srcOfs = ofs + srcstride * beginLine;
 							dstPtr += bmpHDC->stride * beginLine;
-							npdisp_readMemoryWith32Offset(dstPtr, seg, srcOfs, srcstride * numLines);
+							if (!npdisp_readMemoryWith32Offset(dstPtr, seg, srcOfs, srcstride * numLines)) readOK = false;
 						}
 						else {
 							// アライメント合わせのために1ラインずつ転送
@@ -1403,14 +1390,14 @@ int npdisp_MakeBitmapFromPBITMAP(NPDISP_PBITMAP_EXT* srcPBmp, NPDISP_WINDOWS_BMP
 							srcOfs += srcstride * beginLine;
 							dstPtr += bmpHDC->stride * beginLine;
 							for (i = beginLine; i < endLine; i++) {
-								npdisp_readMemoryWith32Offset(dstPtr + beginXbyte, seg, srcOfs + beginXbyte, (endXbyte - beginXbyte));
+								if (!npdisp_readMemoryWith32Offset(dstPtr + beginXbyte, seg, srcOfs + beginXbyte, (endXbyte - beginXbyte))) readOK = false;
 								srcOfs += srcstride;
 								dstPtr += bmpHDC->stride;
 							}
 						}
 					}
 				}
-				if (npdisp.longjmpnum == 0) {
+				if (readOK && npdisp.longjmpnum == 0) {
 					bmpHDC->hOldBmp = SelectObject(bmpHDC->hdc, bmpHDC->hBmp);
 					bmpHDC->lpbi = lpbi;
 					bmpHDC->hBmpDDB = NULL;
@@ -1420,6 +1407,8 @@ int npdisp_MakeBitmapFromPBITMAP(NPDISP_PBITMAP_EXT* srcPBmp, NPDISP_WINDOWS_BMP
 				}
 				else {
 					DeleteObject(bmpHDC->hBmp);
+					bmpHDC->hBmp = NULL;
+					bmpHDC->pBits = NULL;
 					bmpHDC->hdc = NULL;
 					free(lpbi);
 					bmpHDC->lpbi = NULL;
@@ -1468,7 +1457,7 @@ void npdisp_WriteBitmapToPBITMAP(NPDISP_PBITMAP_EXT* dstPBmp, NPDISP_WINDOWS_BMP
 				const int ddbWidth = dstPBmp->bmWidth;
 				const int ddbHeight = (dstPBmp->bmHeight >= 0) ? dstPBmp->bmHeight : -dstPBmp->bmHeight;
 				const int ddbSize = ddbWidth * ddbHeight * dstPBmp->bmBitsPixel / 8;
-				npdisp_writeMemory(bmpHDC->pBits, dstPBmp->bmBitsAddr, ddbSize);
+				if (!npdisp_writeMemory(bmpHDC->pBits, dstPBmp->bmBitsAddr, ddbSize)) return;
 			}
 			return;
 		}
@@ -1530,7 +1519,7 @@ void npdisp_WriteBitmapToPBITMAP(NPDISP_PBITMAP_EXT* dstPBmp, NPDISP_WINDOWS_BMP
 				UINT32 dstOfs = ofs + dststride * (copyBeginLine - j);
 				char* srcPtr = (char*)(bmpHDC->pBits) + bmpHDC->stride * copyBeginLine;
 				for (i = copyBeginLine; i < copyEndLine; i++) {
-					npdisp_writeMemoryWith32Offset(srcPtr + beginXbyte, seg, dstOfs + beginXbyte, (endXbyte - beginXbyte));
+					if (!npdisp_writeMemoryWith32Offset(srcPtr + beginXbyte, seg, dstOfs + beginXbyte, (endXbyte - beginXbyte))) return;
 					dstOfs += dststride;
 					srcPtr += bmpHDC->stride;
 				}
@@ -1545,7 +1534,7 @@ void npdisp_WriteBitmapToPBITMAP(NPDISP_PBITMAP_EXT* dstPBmp, NPDISP_WINDOWS_BMP
 				char* srcPtr = (char*)(bmpHDC->pBits);
 				UINT32 dstOfs = ofs + dststride * beginLine;
 				srcPtr += bmpHDC->stride * beginLine;
-				npdisp_writeMemoryWith32Offset(srcPtr, seg, dstOfs, dststride * numLines);
+				if (!npdisp_writeMemoryWith32Offset(srcPtr, seg, dstOfs, dststride * numLines)) return;
 			}
 			else {
 				// アライメント合わせのために1ラインずつ転送
@@ -1554,7 +1543,7 @@ void npdisp_WriteBitmapToPBITMAP(NPDISP_PBITMAP_EXT* dstPBmp, NPDISP_WINDOWS_BMP
 				dstOfs += dststride * beginLine;
 				srcPtr += bmpHDC->stride * beginLine;
 				for (i = beginLine; i < endLine; i++) {
-					npdisp_writeMemoryWith32Offset(srcPtr + beginXbyte, seg, dstOfs + beginXbyte, (endXbyte - beginXbyte));
+					if (!npdisp_writeMemoryWith32Offset(srcPtr + beginXbyte, seg, dstOfs + beginXbyte, (endXbyte - beginXbyte))) return;
 					dstOfs += dststride;
 					srcPtr += bmpHDC->stride;
 				}

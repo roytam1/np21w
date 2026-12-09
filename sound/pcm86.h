@@ -82,6 +82,12 @@ typedef struct {
 	
 	UINT64	lastclock;
 	UINT64	stepclock;
+
+	// WORKAROUND: FIFOリセット後に何もデータを書かずに再生開始した場合はリセット前のデータを再生　退避用
+	UINT32	reset_readpos;
+	UINT32	reset_wrtpos;
+	SINT32	reset_realbuf;
+	SINT32	reset_virbuf;
 } _PCM86, *PCM86;
 
 typedef struct { // ステートセーブ互換性維持用（変更禁止）

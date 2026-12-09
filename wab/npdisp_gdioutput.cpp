@@ -46,7 +46,8 @@ bool npdisp_func_Output_POLYLINE(HDC tgtDC, NPDISP_WINDOWS_BMPHDC *bmphdc, NPDIS
 				gdiPoints[i].y = pt.y;
 			}
 			else {
-				break;
+				free(gdiPoints);
+				return false;
 			}
 			lpPointsAddr += sizeof(NPDISP_POINT);
 		}
@@ -73,7 +74,7 @@ bool npdisp_func_Output_GetXYRange_POLYLINE(int* xBegin, int* width, int*lineBeg
 			if (pt.y > maxY) maxY = pt.y;
 		}
 		else {
-			break;
+			return false;
 		}
 		lpPointsAddr += sizeof(NPDISP_POINT);
 	}
@@ -98,33 +99,37 @@ bool npdisp_func_Output_GetXYRange_POLYLINE(int* xBegin, int* width, int*lineBeg
 bool npdisp_func_Output_SCANLINES(HDC tgtDC, NPDISP_WINDOWS_BMPHDC* bmphdc, NPDISP_PBITMAP_EXT* dstPBmp, int curPenWidth, HBRUSH curBrush, UINT16 wCount, UINT32 lpPointsAddr)
 {
 	TRACEOUT2(("npdisp_func_Output_SCANLINES %d", wCount));
-	NPDISP_POINT pt;
-	if (npdisp_readMemory(&pt, lpPointsAddr, sizeof(NPDISP_POINT))) {
-		int beginY = pt.y;
-		lpPointsAddr += sizeof(NPDISP_POINT);
-		for (int i = 1; i < wCount; i++) {
-			if (npdisp_readMemory(&pt, lpPointsAddr, sizeof(NPDISP_POINT))) {
-				if (curBrush) {
-					RECT rect;
-					rect.left = pt.x;
-					rect.right = pt.y;
-					rect.top = beginY;
-					rect.bottom = rect.top + 1;
-					FillRect(tgtDC, &rect, curBrush);
-				}
-				else {
-					MoveToEx(tgtDC, pt.x, beginY, NULL);
-					LineTo(tgtDC, pt.y, beginY);
-				}
-			}
-			else {
-				break;
-			}
-			lpPointsAddr += sizeof(NPDISP_POINT);
-		}
-		return true;
+	NPDISP_POINT pointBuf[64];
+	NPDISP_POINT* points = pointBuf;
+	if (wCount > NELEMENTS(pointBuf)) {
+		points = (NPDISP_POINT*)malloc(wCount * sizeof(NPDISP_POINT));
+		if (!points) return false;
 	}
-	return false;
+	int count = wCount ? wCount : 1;
+	for (int i = 0; i < count; i++) {
+		if (!npdisp_readMemory(&points[i], lpPointsAddr, sizeof(NPDISP_POINT))) {
+			if (points != pointBuf) free(points);
+			return false;
+		}
+		lpPointsAddr += sizeof(NPDISP_POINT);
+	}
+	int beginY = points[0].y;
+	for (int i = 1; i < wCount; i++) {
+		if (curBrush) {
+			RECT rect;
+			rect.left = points[i].x;
+			rect.right = points[i].y;
+			rect.top = beginY;
+			rect.bottom = beginY + 1;
+			FillRect(tgtDC, &rect, curBrush);
+		}
+		else {
+			MoveToEx(tgtDC, points[i].x, beginY, NULL);
+			LineTo(tgtDC, points[i].y, beginY);
+		}
+	}
+	if (points != pointBuf) free(points);
+	return true;
 }
 bool npdisp_func_Output_GetXYRange_SCANLINES(int* xBegin, int* width, int*lineBegin, int* numLines, int curPenWidth, HBRUSH curBrush, UINT16 wCount, UINT32 lpPointsAddr)
 {
@@ -201,7 +206,8 @@ bool npdisp_func_Output_WINDPOLYGON(HDC tgtDC, NPDISP_WINDOWS_BMPHDC* bmphdc, NP
 				gdiPoints[i].y = pt.y;
 			}
 			else {
-				break;
+				free(gdiPoints);
+				return false;
 			}
 			lpPointsAddr += sizeof(NPDISP_POINT);
 		}
@@ -224,7 +230,8 @@ bool npdisp_func_Output_ALTPOLYGON(HDC tgtDC, NPDISP_WINDOWS_BMPHDC* bmphdc, NPD
 				gdiPoints[i].y = pt.y;
 			}
 			else {
-				break;
+				free(gdiPoints);
+				return false;
 			}
 			lpPointsAddr += sizeof(NPDISP_POINT);
 		}
@@ -252,7 +259,7 @@ bool npdisp_func_Output_GetXYRange_POLYGON(int* xBegin, int* width, int*lineBegi
 			if (pt.y > maxY) maxY = pt.y;
 		}
 		else {
-			break;
+			return false;
 		}
 		lpPointsAddr += sizeof(NPDISP_POINT);
 	}
@@ -519,7 +526,8 @@ bool npdisp_func_Output_POLYBEZIER(HDC tgtDC, NPDISP_WINDOWS_BMPHDC* bmphdc, NPD
 				gdiPoints[i].y = pt.y;
 			}
 			else {
-				break;
+				free(gdiPoints);
+				return false;
 			}
 			lpPointsAddr += sizeof(NPDISP_POINT);
 		}
@@ -546,7 +554,7 @@ bool npdisp_func_Output_GetXYRange_POLYBEZIER(int* xBegin, int* width, int*lineB
 			if (pt.y > maxY) maxY = pt.y;
 		}
 		else {
-			break;
+			return false;
 		}
 		lpPointsAddr += sizeof(NPDISP_POINT);
 	}
@@ -574,7 +582,8 @@ bool npdisp_func_Output_WINDPOLYPOLYGON(HDC tgtDC, NPDISP_WINDOWS_BMPHDC* bmphdc
 	std::vector<POINT> pointList;
 	std::vector<int> pointsList;
 	for (int i = 0; i < wCount; i++) {
-		UINT16 points = npdisp_readMemory16(lpPointsAddr);
+		UINT16 points;
+		if (!npdisp_readMemory(&points, lpPointsAddr, sizeof(points))) return false;
 		lpPointsAddr += sizeof(UINT16);
 		for (int j = 0; j < points; j++) {
 			NPDISP_POINT pt;
@@ -583,29 +592,32 @@ bool npdisp_func_Output_WINDPOLYPOLYGON(HDC tgtDC, NPDISP_WINDOWS_BMPHDC* bmphdc
 				pointList.push_back(gdipt);
 			}
 			else {
-				goto errorout;
+				return false;
 			}
 			lpPointsAddr += sizeof(NPDISP_POINT);
 		}
 		pointsList.push_back(points);
 	}
+	if (npdisp.longjmpnum || pointList.empty() || pointsList.empty()) return false;
 	SetPolyFillMode(tgtDC, WINDING);
 	PolyPolygon(tgtDC, &(pointList[0]), &(pointsList[0]), wCount);
-errorout:
 	return true;
 }
 bool npdisp_func_Output_ALTPOLYPOLYGON(HDC tgtDC, NPDISP_WINDOWS_BMPHDC* bmphdc, NPDISP_PBITMAP_EXT* dstPBmp, int curPenWidth, HBRUSH curBrush, UINT16 wCount, UINT32 lpPointsAddr)
 {
 	TRACEOUT2(("npdisp_func_Output_POLYPOLYGON | ALT %d", wCount));
 	std::vector<int> pointsList;
-	UINT32 polypolyPointCountAddr = npdisp_readMemory32(lpPointsAddr);
+	UINT32 polypolyPointCountAddr;
+	if (!npdisp_readMemory(&polypolyPointCountAddr, lpPointsAddr, sizeof(polypolyPointCountAddr))) return false;
 	for (int i = 0; i < wCount; i++) {
-		const UINT32 points = npdisp_readMemory32(polypolyPointCountAddr);
+		UINT32 points;
+		if (!npdisp_readMemory(&points, polypolyPointCountAddr, sizeof(points))) return false;
 		pointsList.push_back(points);
 		polypolyPointCountAddr += sizeof(UINT32);
 	}
 	std::vector<POINT> pointList;
-	UINT32 polypolyPointsAddr = npdisp_readMemory32(lpPointsAddr + 4);
+	UINT32 polypolyPointsAddr;
+	if (!npdisp_readMemory(&polypolyPointsAddr, lpPointsAddr + 4, sizeof(polypolyPointsAddr))) return false;
 	for (int i = 0; i < wCount; i++) {
 		const int points = pointsList[i];
 		for (int j = 0; j < points; j++) {
@@ -615,14 +627,14 @@ bool npdisp_func_Output_ALTPOLYPOLYGON(HDC tgtDC, NPDISP_WINDOWS_BMPHDC* bmphdc,
 				pointList.push_back(gdipt);
 			}
 			else {
-				goto errorout;
+				return false;
 			}
 			polypolyPointsAddr += sizeof(NPDISP_POINT);
 		}
 	}
+	if (npdisp.longjmpnum || pointList.empty() || pointsList.empty()) return false;
 	SetPolyFillMode(tgtDC, ALTERNATE);
 	PolyPolygon(tgtDC, &(pointList[0]), &(pointsList[0]), wCount);
-errorout:
 	return true;
 }
 bool npdisp_func_Output_GetXYRange_POLYPOLYGON(int* xBegin, int* width, int*lineBegin, int* numLines, int curPenWidth, HBRUSH curBrush, UINT16 wCount, UINT32 lpPointsAddr)

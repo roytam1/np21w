@@ -813,6 +813,7 @@
 #define IDM_NOSOUND                     40641
 #define IDM_PC9801_14                   40642
 #define IDM_PC9801_26K                  40643
+#define IDM_PC9801_73                   49662
 #define IDM_PC9801_86                   40644
 #define IDM_PC9801_26_86                40645
 #define IDM_PC9801_86_CB                40646

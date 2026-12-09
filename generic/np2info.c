@@ -246,6 +246,10 @@ static void info_sound(OEMCHAR *str, int maxlen, const NP2INFOEX *ex)
 			lpBoard = OEMTEXT("PC-9801-26");
 			break;
 
+		case SOUNDID_PC_9801_73:
+			lpBoard = OEMTEXT("PC-9801-73");
+			break;
+
 		case SOUNDID_PC_9801_86:
 			lpBoard = OEMTEXT("PC-9801-86");
 			break;

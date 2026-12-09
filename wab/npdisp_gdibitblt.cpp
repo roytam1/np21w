@@ -88,8 +88,13 @@ UINT16 npdisp_func_StretchBlt_VRAMtoVRAM(int hasDstDev, int hasSrcDev, UINT32 lp
 	bool isStretch = wDestXext != wSrcXext || wDestYext != wSrcYext;
 	if (isStretch) {
 		TRACEOUT_BITBLT(("Stretchlt VRAM -> VRAM DEST X:%d Y:%d W:%d H:%d, rop:%08x", wDestX, wDestY, wDestXext, wDestYext, Rop3));
-		if (npdisp.version >= 4 && npdisp.isWin9x) {
-			if (lpDrawModeAddr) stretchMode = npdisp_readMemory16(lpDrawModeAddr + 36); // Win9x StretchBltModeを読む
+		if (npdisp.version >= 4) {
+			if (npdisp.isWin9x) {
+				if (lpDrawModeAddr) stretchMode = npdisp_readMemory16(lpDrawModeAddr + 36); // Win9x StretchBltModeを読む
+			}
+			else {
+				if (lpDrawModeAddr) stretchMode = npdisp_readMemory16(lpDrawModeAddr + 0x40); // Win3.1 StretchBltMode?を読む
+			}
 		}
 		else {
 			if (npdisp.bpp == 1) return 0xffff; //モノクロソースの時はCOLORONCOLOR以外だと致命的なのでGDIにやらせる
@@ -98,11 +103,12 @@ UINT16 npdisp_func_StretchBlt_VRAMtoVRAM(int hasDstDev, int hasSrcDev, UINT32 lp
 	else {
 		TRACEOUT_BITBLT(("BitBlt VRAM -> VRAM DEST X:%d Y:%d W:%d H:%d, rop:%08x", wDestX, wDestY, wDestXext, wDestYext, Rop3));
 	}
+	if (npdisp.longjmpnum) return 0;
 	HRGN hRgn = NULL;
 	if (lpClipAddr) {
 		RECT cliprect = { 0 };
 		NPDISP_RECT rectTmp = { 0 };
-		npdisp_readMemory(&rectTmp, lpClipAddr, sizeof(NPDISP_RECT));
+		if (!npdisp_readMemory(&rectTmp, lpClipAddr, sizeof(NPDISP_RECT))) return 0;
 		cliprect.top = rectTmp.top;
 		cliprect.left = rectTmp.left;
 		cliprect.bottom = rectTmp.bottom;
@@ -111,6 +117,12 @@ UINT16 npdisp_func_StretchBlt_VRAMtoVRAM(int hasDstDev, int hasSrcDev, UINT32 lp
 	}
 	NPDISP_DRAWMODE drawMode = { 0 };
 	int hasDrawMode = npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(NPDISP_DRAWMODE));
+	NPDISP_BRUSH brush = { 0 };
+	if (npdisp.longjmpnum || (lpDrawModeAddr && !hasDrawMode) ||
+		(lpPBrushAddr && !npdisp_readMemory(&brush, lpPBrushAddr, sizeof(brush)))) {
+		if (hRgn) DeleteObject(hRgn);
+		return 0;
+	}
 	if (hasDrawMode) {
 		if (memcmp(&drawMode, &npdispwin.lastScreenDrawMode, sizeof(NPDISP_DRAWMODE)) != 0) {
 			npdispwin.lastScreenDrawMode = drawMode;
@@ -127,8 +139,7 @@ UINT16 npdisp_func_StretchBlt_VRAMtoVRAM(int hasDstDev, int hasSrcDev, UINT32 lp
 	}
 	if (lpPBrushAddr) {
 		// ブラシがあれば選択
-		NPDISP_BRUSH brush = { 0 };
-		if (npdisp_readMemory(&brush, lpPBrushAddr, sizeof(NPDISP_BRUSH))) {
+		{
 			if (brush.key != 0) {
 				auto it = npdispwin.brushes.find(brush.key);
 				if (it != npdispwin.brushes.end()) {
@@ -235,18 +246,24 @@ UINT16 npdisp_func_StretchBlt_MEMtoVRAM(int hasDstDev, int hasSrcDev, UINT32 lpD
 	bool isStretch = wDestXext != wSrcXext || wDestYext != wSrcYext;
 	if (isStretch) {
 		TRACEOUT_BITBLT(("Stretchlt MEM -> VRAM DEST X:%d Y:%d W:%d H:%d, rop:%08x", wDestX, wDestY, wDestXext, wDestYext, Rop3));
-		if (npdisp.version >= 4 && npdisp.isWin9x) {
-			if (lpDrawModeAddr) stretchMode = npdisp_readMemory16(lpDrawModeAddr + 36); // Win9x StretchBltModeを読む
+		if (npdisp.version >= 4) {
+			if (npdisp.isWin9x) {
+				if (lpDrawModeAddr) stretchMode = npdisp_readMemory16(lpDrawModeAddr + 36); // Win9x StretchBltModeを読む
+			}
+			else {
+				if (lpDrawModeAddr) stretchMode = npdisp_readMemory16(lpDrawModeAddr + 0x40); // Win3.1 StretchBltMode?を読む
+			}
 		}
 	}
 	else {
 		TRACEOUT_BITBLT(("BitBlt MEM -> VRAM DEST X:%d Y:%d W:%d H:%d, rop:%08x", wDestX, wDestY, wDestXext, wDestYext, Rop3));
 	}
+	if (npdisp.longjmpnum) return 0;
 	HRGN hRgn = NULL;
 	if (lpClipAddr) {
 		RECT cliprect = { 0 };
 		NPDISP_RECT rectTmp = { 0 };
-		npdisp_readMemory(&rectTmp, lpClipAddr, sizeof(NPDISP_RECT));
+		if (!npdisp_readMemory(&rectTmp, lpClipAddr, sizeof(NPDISP_RECT))) return 0;
 		cliprect.top = rectTmp.top;
 		cliprect.left = rectTmp.left;
 		cliprect.bottom = rectTmp.bottom;
@@ -262,6 +279,13 @@ UINT16 npdisp_func_StretchBlt_MEMtoVRAM(int hasDstDev, int hasSrcDev, UINT32 lpD
 				npdisp_ConvertToDDBMonoBitmap(&bmphdc);
 				NPDISP_DRAWMODE drawMode = { 0 };
 				int hasDrawMode = npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(NPDISP_DRAWMODE));
+				NPDISP_BRUSH brush = { 0 };
+				if (npdisp.longjmpnum || (lpDrawModeAddr && !hasDrawMode) ||
+					(lpPBrushAddr && !npdisp_readMemory(&brush, lpPBrushAddr, sizeof(brush)))) {
+					npdisp_FreeBitmap(&bmphdc);
+					if (hRgn) DeleteObject(hRgn);
+					return 0;
+				}
 				if (hasDrawMode) {
 					if (memcmp(&drawMode, &npdispwin.lastScreenDrawMode, sizeof(NPDISP_DRAWMODE)) != 0) {
 						npdispwin.lastScreenDrawMode = drawMode;
@@ -286,8 +310,7 @@ UINT16 npdisp_func_StretchBlt_MEMtoVRAM(int hasDstDev, int hasSrcDev, UINT32 lpD
 				}
 				if (lpPBrushAddr) {
 					// ブラシがあれば選択
-					NPDISP_BRUSH brush = { 0 };
-					if (npdisp_readMemory(&brush, lpPBrushAddr, sizeof(NPDISP_BRUSH))) {
+					{
 						if (brush.key != 0) {
 							auto it = npdispwin.brushes.find(brush.key);
 							if (it != npdispwin.brushes.end()) {
@@ -409,7 +432,7 @@ UINT16 npdisp_func_StretchBlt_MEMtoVRAM(int hasDstDev, int hasSrcDev, UINT32 lpD
 			retValue = 0xffff; //モノクロソースの時はCOLORONCOLOR以外だと致命的なのでGDIにやらせる
 		}
 	}
-	else if (lpPBrushAddr) {
+	else if (lpPBrushAddr && !npdisp.longjmpnum) {
 		NPDISP_BRUSH brush = { 0 };
 		TRACEOUT_BITBLT(("-> BRUSH"));
 		if (npdisp_readMemory(&brush, lpPBrushAddr, sizeof(NPDISP_BRUSH))) {
@@ -424,6 +447,10 @@ UINT16 npdisp_func_StretchBlt_MEMtoVRAM(int hasDstDev, int hasSrcDev, UINT32 lpD
 						TRACEOUT_BITBLT(("-> style=%d, hatch=%d, color=%08x", value.lbrush.lbStyle, value.lbrush.lbHatch, value.lbrush.lbColor));
 						NPDISP_DRAWMODE drawMode = { 0 };
 						int hasDrawMode = npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(NPDISP_DRAWMODE));
+						if (npdisp.longjmpnum || (lpDrawModeAddr && !hasDrawMode)) {
+							if (hRgn) DeleteObject(hRgn);
+							return 0;
+						}
 						SelectObject(npdispwin.hdc, value.brs);
 						if (hasDrawMode) {
 							if (npdispwin.hdc != npdispwin.hdc || memcmp(&drawMode, &npdispwin.lastScreenDrawMode, sizeof(NPDISP_DRAWMODE)) != 0) {
@@ -509,8 +536,13 @@ UINT16 npdisp_func_StretchBlt_VRAMtoMEM(int hasDstDev, int hasSrcDev, UINT32 lpD
 	bool isStretch = wDestXext != wSrcXext || wDestYext != wSrcYext;
 	if (isStretch) {
 		TRACEOUT_BITBLT(("Stretchlt VRAM -> MEM DEST X:%d Y:%d W:%d H:%d, rop:%08x", wDestX, wDestY, wDestXext, wDestYext, Rop3));
-		if (npdisp.version >= 4 && npdisp.isWin9x) {
-			if (lpDrawModeAddr) stretchMode = npdisp_readMemory16(lpDrawModeAddr + 36); // Win9x StretchBltModeを読む
+		if (npdisp.version >= 4) {
+			if (npdisp.isWin9x) {
+				if (lpDrawModeAddr) stretchMode = npdisp_readMemory16(lpDrawModeAddr + 36); // Win9x StretchBltModeを読む
+			}
+			else {
+				if (lpDrawModeAddr) stretchMode = npdisp_readMemory16(lpDrawModeAddr + 0x40); // Win3.1 StretchBltMode?を読む
+			}
 		}
 		else {
 			if (npdisp.bpp == 1) return 0xffff; //モノクロソースの時はCOLORONCOLOR以外だと致命的なのでGDIにやらせる
@@ -519,11 +551,12 @@ UINT16 npdisp_func_StretchBlt_VRAMtoMEM(int hasDstDev, int hasSrcDev, UINT32 lpD
 	else {
 		TRACEOUT_BITBLT(("BitBlt VRAM -> MEM DEST X:%d Y:%d W:%d H:%d, rop:%08x", wDestX, wDestY, wDestXext, wDestYext, Rop3));
 	}
+	if (npdisp.longjmpnum) return 0;
 	HRGN hRgn = NULL;
 	if (lpClipAddr) {
 		RECT cliprect = { 0 };
 		NPDISP_RECT rectTmp = { 0 };
-		npdisp_readMemory(&rectTmp, lpClipAddr, sizeof(NPDISP_RECT));
+		if (!npdisp_readMemory(&rectTmp, lpClipAddr, sizeof(NPDISP_RECT))) return 0;
 		cliprect.top = rectTmp.top;
 		cliprect.left = rectTmp.left;
 		cliprect.bottom = rectTmp.bottom;
@@ -538,6 +571,13 @@ UINT16 npdisp_func_StretchBlt_VRAMtoMEM(int hasDstDev, int hasSrcDev, UINT32 lpD
 			npdisp_ConvertToDDBMonoBitmap(&bmphdc);
 			NPDISP_DRAWMODE drawMode = { 0 };
 			int hasDrawMode = npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(NPDISP_DRAWMODE));
+			NPDISP_BRUSH brush = { 0 };
+			if (npdisp.longjmpnum || (lpDrawModeAddr && !hasDrawMode) ||
+				(lpPBrushAddr && !npdisp_readMemory(&brush, lpPBrushAddr, sizeof(brush)))) {
+				npdisp_FreeBitmap(&bmphdc);
+				if (hRgn) DeleteObject(hRgn);
+				return 0;
+			}
 			if (hasDrawMode) {
 				if (bmphdc.hdc != npdispwin.hdc || memcmp(&drawMode, &npdispwin.lastScreenDrawMode, sizeof(NPDISP_DRAWMODE)) != 0) {
 					if (bmphdc.hdc == npdispwin.hdc) npdispwin.lastScreenDrawMode = drawMode;
@@ -561,8 +601,7 @@ UINT16 npdisp_func_StretchBlt_VRAMtoMEM(int hasDstDev, int hasSrcDev, UINT32 lpD
 			}
 			if (lpPBrushAddr) {
 				// ブラシがあれば選択
-				NPDISP_BRUSH brush = { 0 };
-				if (npdisp_readMemory(&brush, lpPBrushAddr, sizeof(NPDISP_BRUSH))) {
+				{
 					if (brush.key != 0) {
 						auto it = npdispwin.brushes.find(brush.key);
 						if (it != npdispwin.brushes.end()) {
@@ -702,18 +741,24 @@ UINT16 npdisp_func_StretchBlt_MEMtoMEM(int hasDstDev, int hasSrcDev, UINT32 lpDe
 	bool isStretch = wDestXext != wSrcXext || wDestYext != wSrcYext;
 	if (isStretch) {
 		TRACEOUT_BITBLT(("Stretchlt MEM -> MEM DEST X:%d Y:%d W:%d H:%d, rop:%08x", wDestX, wDestY, wDestXext, wDestYext, Rop3));
-		if (npdisp.version >= 4 && npdisp.isWin9x) {
-			if (lpDrawModeAddr) stretchMode = npdisp_readMemory16(lpDrawModeAddr + 36); // Win9x StretchBltModeを読む
+		if (npdisp.version >= 4) {
+			if (npdisp.isWin9x) {
+				if (lpDrawModeAddr) stretchMode = npdisp_readMemory16(lpDrawModeAddr + 36); // Win9x StretchBltModeを読む
+			}
+			else {
+				if (lpDrawModeAddr) stretchMode = npdisp_readMemory16(lpDrawModeAddr + 0x40); // Win3.1 StretchBltMode?を読む
+			}
 		}
 	}
 	else {
 		TRACEOUT_BITBLT(("BitBlt MEM -> MEM DEST X:%d Y:%d W:%d H:%d, rop:%08x", wDestX, wDestY, wDestXext, wDestYext, Rop3));
 	}
+	if (npdisp.longjmpnum) return 0;
 	HRGN hRgn = NULL;
 	if (lpClipAddr) {
 		RECT cliprect = { 0 };
 		NPDISP_RECT rectTmp = { 0 };
-		npdisp_readMemory(&rectTmp, lpClipAddr, sizeof(NPDISP_RECT));
+		if (!npdisp_readMemory(&rectTmp, lpClipAddr, sizeof(NPDISP_RECT))) return 0;
 		cliprect.top = rectTmp.top;
 		cliprect.left = rectTmp.left;
 		cliprect.bottom = rectTmp.bottom;
@@ -738,6 +783,14 @@ UINT16 npdisp_func_StretchBlt_MEMtoMEM(int hasDstDev, int hasSrcDev, UINT32 lpDe
 							HDC srcHDC = srcbmphdc.hdc;
 							NPDISP_DRAWMODE drawMode = { 0 };
 							int hasDrawMode = npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(NPDISP_DRAWMODE));
+							NPDISP_BRUSH brush = { 0 };
+							if (npdisp.longjmpnum || (lpDrawModeAddr && !hasDrawMode) ||
+								(lpPBrushAddr && !npdisp_readMemory(&brush, lpPBrushAddr, sizeof(brush)))) {
+								npdisp_FreeBitmap(&dstbmphdc);
+								npdisp_FreeBitmap(&srcbmphdc);
+								if (hRgn) DeleteObject(hRgn);
+								return 0;
+							}
 							if (hasDrawMode) {
 								if (dstbmphdc.hdc != npdispwin.hdc || memcmp(&drawMode, &npdispwin.lastScreenDrawMode, sizeof(NPDISP_DRAWMODE)) != 0) {
 									if (dstbmphdc.hdc == npdispwin.hdc) npdispwin.lastScreenDrawMode = drawMode;
@@ -762,8 +815,7 @@ UINT16 npdisp_func_StretchBlt_MEMtoMEM(int hasDstDev, int hasSrcDev, UINT32 lpDe
 							}
 							if (lpPBrushAddr) {
 								// ブラシがあれば選択
-								NPDISP_BRUSH brush = { 0 };
-								if (npdisp_readMemory(&brush, lpPBrushAddr, sizeof(NPDISP_BRUSH))) {
+								{
 									if (brush.key != 0) {
 										auto it = npdispwin.brushes.find(brush.key);
 										if (it != npdispwin.brushes.end()) {
@@ -920,6 +972,11 @@ UINT16 npdisp_func_StretchBlt_MEMtoMEM(int hasDstDev, int hasSrcDev, UINT32 lpDe
 								TRACEOUT_BITBLT(("-> style=%d, hatch=%d, color=%08x", value.lbrush.lbStyle, value.lbrush.lbHatch, value.lbrush.lbColor));
 								NPDISP_DRAWMODE drawMode = { 0 };
 								int hasDrawMode = npdisp_readMemory(&drawMode, lpDrawModeAddr, sizeof(NPDISP_DRAWMODE));
+								if (npdisp.longjmpnum || (lpDrawModeAddr && !hasDrawMode)) {
+									npdisp_FreeBitmap(&dstbmphdc);
+									if (hRgn) DeleteObject(hRgn);
+									return 0;
+								}
 								if (hasDrawMode) {
 									if (dstbmphdc.hdc != npdispwin.hdc || memcmp(&drawMode, &npdispwin.lastScreenDrawMode, sizeof(NPDISP_DRAWMODE)) != 0) {
 										if (dstbmphdc.hdc == npdispwin.hdc) npdispwin.lastScreenDrawMode = drawMode;

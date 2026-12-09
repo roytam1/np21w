@@ -881,6 +881,9 @@ static UINT GetSoundFlags(SOUNDID nSoundID)
 		case SOUNDID_PC_9801_26K:
 			return FLAG_OPNA1;
 
+		case SOUNDID_PC_9801_73:
+			return FLAG_OPNA1 | FLAG_PCM86;
+
 		case SOUNDID_PC_9801_86:
 			return FLAG_OPNA1 | FLAG_PCM86;
 

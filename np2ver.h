@@ -4,11 +4,11 @@
  */
 
 #if defined(SUPPORT_IA32_HAXM)
-#define	NP2VER_CORE			"ver.0.86 rev.107HAX"
+#define	NP2VER_CORE			"ver.0.86 rev.108HAX"
 #elif defined(SUPPORT_IA32_WHPX)
-#define	NP2VER_CORE			"ver.0.86 rev.107WHPX"
+#define	NP2VER_CORE			"ver.0.86 rev.108WHPX"
 #else
-#define	NP2VER_CORE			"ver.0.86 rev.107"
+#define	NP2VER_CORE			"ver.0.86 rev.108"
 #endif
 
 // #define	NP2VER_WIN9X

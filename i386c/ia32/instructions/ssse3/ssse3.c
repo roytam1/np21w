@@ -46,10 +46,7 @@
 
 static INLINE void
 SSSE3_check_NM_EXCEPTION(){
-	// SSSE3 ?  ? UD(     I y R [ h  O) ??       
-	if(!(i386cpuid.cpu_feature_ecx & CPU_FEATURE_ECX_SSSE3)){
-		EXCEPTION(UD_EXCEPTION, 0);
-	}
+	/* CPUID availability is handled by insttable_set_cpu_features(). */
 	//  G ~     [ V     ? UD(     I y R [ h  O) ??       
 	if(CPU_CR0 & CPU_CR0_EM){
 		EXCEPTION(UD_EXCEPTION, 0);

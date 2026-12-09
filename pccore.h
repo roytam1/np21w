@@ -83,6 +83,13 @@ enum {
 	FPU_TYPE_DOSBOX2	= 2  /* DOSBox FPU+INT64 */
 };
 
+/* Neko Processor IIのCPUベンダ文字列 */
+enum {
+	CPU_NEKO_VENDOR_DEFAULT = 0,
+	CPU_NEKO_VENDOR_AMD,
+	CPU_NEKO_VENDOR_INTEL
+};
+
 #if defined(SUPPORT_WAB_NPDISP)
 enum {
 	NPDISP_ACCEL_LEGACY		= 0,
@@ -101,18 +108,18 @@ enum {
 };
 #endif
 
-/**
- * @brief config
- */
-/* Scanline processing: bulk, palette events, or real raster capture. */
+/* スキャンライン処理モード */
 #define SCANMODE_BULK		0
 #define SCANMODE_PALETTES	1
 #define SCANMODE_SCANLINES	2
 
-/* Real ScanlinesのテキストVRAM取り込み単位。 */
+/* Real ScanlinesのテキストVRAM取り込み単位 */
 #define TEXTSCAN_CHARROW	0
 #define TEXTSCAN_SCANLINE	1
 
+/**
+ * @brief config
+ */
 struct tagNP2Config
 {
 	// エミュレート中によく参照される奴
@@ -384,6 +391,7 @@ struct tagNP2Config
 #if defined(SUPPORT_MOVSP_IRQ_DELAY)
 	UINT8	movspirqdelay; // MOV SP命令直後の割り込みを抑制する
 #endif
+	UINT8	cpu_neko_vendor; // Neko Processor II vendor ID
 };
 typedef struct tagNP2Config  NP2CFG;		/*!< The define of config */
 

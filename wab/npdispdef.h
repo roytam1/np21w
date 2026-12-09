@@ -258,6 +258,10 @@
 
 #define NPDISP_CONTROL_NP2DCIENABLE			0x7222
 #define NPDISP_CONTROL_NP2DCIDISABLE		0x7223
+#define NPDISP_CONTROL_NP2RESIZE			0x7224
+#define NPDISP_RESIZE_MAGIC					0x3552
+#define NPDISP_RESIZE_QUERY					0
+#define NPDISP_RESIZE_APPLY					1
 
 #define NPDISP_CONTROL_DCI_DCICREATEPRIMARYSURFACE		1
 #define NPDISP_CONTROL_DCI_DCICREATEOFFSCREENSURFACE	2
@@ -689,6 +693,27 @@ extern "C" {
 		SINT16 dpPalReserved;
 		SINT16 dpPalResolution;
 	} NPDISP_GDIINFO;
+	typedef struct {
+		UINT16 magic;
+		UINT16 operation;
+		UINT16 oldWidth;
+		UINT16 oldHeight;
+		UINT16 newWidth;
+		UINT16 newHeight;
+		UINT32 gdiInfoAddr;
+		UINT32 pDeviceAddr;
+		UINT32 bmpInfoAddr;
+	} NPDISP_RESIZE_REQUEST;
+	typedef struct {
+		UINT32 gdiInfoAddr;
+		UINT32 pDeviceAddr;
+		UINT32 bmpInfoAddr;
+		UINT16 bpp;
+		UINT16 dibBpp;
+		UINT16 oldPitch;
+		UINT16 newPitch;
+		NPDISP_GDIINFO gdiInfo;
+	} NPDISP_RESIZE_INFO;
 	typedef struct {
 		char dmDeviceName[32];
 		UINT16 dmSpecVersion;

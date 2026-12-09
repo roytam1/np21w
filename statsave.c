@@ -82,6 +82,7 @@ int ga1280a_sfload(STFLAGH sfh, const SFENTRY* tbl);
 #endif
 #if defined(CPUCORE_IA32)
 #include "ia32/instructions/fpu/fp.h"
+#include "ia32/inst_table.h"
 #endif
 #if defined(BIOS_IO_EMULATION)
 #include "bios/bios.h"
@@ -1996,6 +1997,7 @@ const SFENTRY	*tblterm;
 #if defined(USE_CPU_EIPMASK)
 	CPU_EIPMASK = CPU_STATSAVE.cpu_inst_default.op_32 ? 0xffffffff : 0xffff;
 #endif
+	insttable_set_cpu_features();
 	fpu_initialize(0);
 #endif
 

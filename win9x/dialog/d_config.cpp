@@ -89,6 +89,8 @@ static const CComboData::Entry s_cputype[] =
 	{MAKEINTRESOURCE(IDS_CPU_AMD_K8_ATHLON64X2),20},
 	{MAKEINTRESOURCE(IDS_CPU_AMD_K10_PHENOM),	21},
 	{MAKEINTRESOURCE(IDS_CPU_NEKOPRO),	255},
+	{MAKEINTRESOURCE(IDS_CPU_NEKOPRO_AMD),	256},
+	{MAKEINTRESOURCE(IDS_CPU_NEKOPRO_INTEL),	257},
 };
 static const CComboData::Entry s_cputype_286[] =
 {
@@ -578,6 +580,8 @@ NekoCPUCheck:
 	   np2cfg.cpu_feature == 0 &&
 	   np2cfg.cpu_feature_ecx == 0 &&
 	   np2cfg.cpu_feature_ex == 0){
+		if(np2cfg.cpu_neko_vendor == CPU_NEKO_VENDOR_AMD) return 256;
+		if(np2cfg.cpu_neko_vendor == CPU_NEKO_VENDOR_INTEL) return 257;
 		return 255;
 	}
 #endif
@@ -846,6 +850,8 @@ int CConfigureDlg::SetCpuTypeIndex(UINT index){
 		strcpy(np2cfg.cpu_brandstring, CPU_BRAND_STRING_AMD_K10_PHENOM);
 		np2cfg.cpu_brandid = CPU_BRAND_ID_AMD_K10_PHENOM;
 		break;
+	case 256:
+	case 257:
 	case 255: // 全機能使用可
 		np2cfg.cpu_family = 0;
 		np2cfg.cpu_model = 0;
@@ -854,12 +860,18 @@ int CConfigureDlg::SetCpuTypeIndex(UINT index){
 		np2cfg.cpu_feature_ecx = 0;
 		np2cfg.cpu_feature_ex = 0;
 		np2cfg.cpu_eflags_mask = 0;
-		strcpy(np2cfg.cpu_vendor, CPU_VENDOR_NEKOPRO);
-		strcpy(np2cfg.cpu_brandstring, CPU_BRAND_STRING_NEKOPRO);
+		np2cfg.cpu_neko_vendor = (index == 256) ? CPU_NEKO_VENDOR_AMD :
+			(index == 257) ? CPU_NEKO_VENDOR_INTEL : CPU_NEKO_VENDOR_DEFAULT;
+		strcpy(np2cfg.cpu_vendor, (index == 256) ? CPU_VENDOR_AMD :
+			(index == 257) ? CPU_VENDOR_INTEL : CPU_VENDOR_NEKOPRO);
+		strcpy(np2cfg.cpu_brandstring, CPU_BRAND_STRING_NEKOPRO2);
 		np2cfg.cpu_brandid = 0;
 		break;
 	default:
 		return 0;
+	}
+	if(index != 256 && index != 257){
+		np2cfg.cpu_neko_vendor = CPU_NEKO_VENDOR_DEFAULT;
 	}
 //#ifdef UNICODE
 //	MultiByteToWideChar(CP_ACP, 0, np2cfg.cpu_vendor, -1, np2cfg.cpu_vendor_o, sizeof(np2cfg.cpu_vendor_o));

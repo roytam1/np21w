@@ -118,6 +118,10 @@ extern "C" {
 
 		// Windows 2000 linear framebuffer mode.
 		UINT8 w2kLfb;
+
+		// EnableでGDIから渡されたfar pointer 画面リサイズ用
+		UINT32 gdiInfoAddr;
+		UINT32 pDeviceAddr;
 	} NPDISP;
 
 	extern NPDISP		npdisp;

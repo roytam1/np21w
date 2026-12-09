@@ -34,6 +34,7 @@
 #include "sound/soundrom.h"
 
 #include "ia32/instructions/fpu/fp.h"
+#include "inst_table.h"
 
 #if defined(SUPPORT_IA32_HAXM)
 #include "i386hax/haxfunc.h"
@@ -51,7 +52,11 @@ ia32_initreg(void)
 
 	CPU_STATSAVE.cpu_inst_default.seg_base = (UINT32)-1;
 
-	CPU_EDX = (CPU_FAMILY << 8) | (CPU_MODEL << 4) | CPU_STEPPING;
+	CPU_EDX = (((i386cpuid.cpu_family >> 4) & 0xff) << 20) |
+			  (((i386cpuid.cpu_model >> 4) & 0xf) << 16) |
+			  ((i386cpuid.cpu_family & 0xf) << 8) |
+			  ((i386cpuid.cpu_model & 0xf) << 4) |
+			  (i386cpuid.cpu_stepping & 0xf);
 	CPU_EFLAG = 2;
 	CPU_CR0 = CPU_CR0_CD | CPU_CR0_NW;
 #if defined(USE_FPU)
@@ -92,6 +97,7 @@ ia32_initreg(void)
 	CPU_ADRSMASK = 0x000fffff;
 
 	tlb_init();
+	insttable_set_cpu_features();
 	fpu_initialize(1);
 
 #if defined(USE_CPU_EIPMASK)

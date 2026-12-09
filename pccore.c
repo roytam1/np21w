@@ -207,7 +207,7 @@ const OEMCHAR np2version[] = OEMTEXT(NP2VER_CORE);
 				0, 0xff00, 
 				0, 0, 0,
 				1,
-				CPU_VENDOR, CPU_FAMILY, CPU_MODEL, CPU_STEPPING, CPU_FEATURES, CPU_FEATURES_EX, CPU_BRAND_STRING, OEMTEXT(""), OEMTEXT(""), CPU_BRAND_ID_AUTO, CPU_FEATURES_ECX, CPU_EFLAGS_MASK, CPU_FEATURES_EX_ECX,
+				CPU_VENDOR, CPU_FAMILY, CPU_MODEL, CPU_STEPPING, CPU_FEATURES, CPU_FEATURES_EX, CPU_BRAND_STRING, OEMTEXT(""), OEMTEXT(""), CPU_BRAND_ID_AUTO, CPU_FEATURES_ECX, CPU_FEATURES_EX_ECX, CPU_EFLAGS_MASK,
 				FPU_TYPE_SOFTFLOAT,
 #if defined(SUPPORT_FAST_MEMORYCHECK)
 				1,
@@ -801,8 +801,12 @@ void pccore_reset(void) {
 		strcat(np2cfg.cpu_brandstring, " ");
 	}
 #endif
-	strcpy(i386cpuid.cpu_vendor, np2cfg.cpu_vendor);
 	if(np2cfg.cpu_family == 0 && np2cfg.cpu_model == 0 && np2cfg.cpu_stepping == 0 && np2cfg.cpu_feature == 0 && np2cfg.cpu_feature_ex == 0){
+		if(np2cfg.cpu_neko_vendor == CPU_NEKO_VENDOR_AMD){
+			strcpy(np2cfg.cpu_vendor, CPU_VENDOR_AMD);
+		}else if(np2cfg.cpu_neko_vendor == CPU_NEKO_VENDOR_INTEL){
+			strcpy(np2cfg.cpu_vendor, CPU_VENDOR_INTEL);
+		}
 		// 設定に関係なく全部使えるようにする
 		i386cpuid.cpu_family = CPU_FAMILY;
 		i386cpuid.cpu_model = CPU_MODEL;
@@ -824,6 +828,7 @@ void pccore_reset(void) {
 		i386cpuid.cpu_eflags_mask = (AC_FLAG) & np2cfg.cpu_eflags_mask;
 		i386cpuid.cpu_brandid = np2cfg.cpu_brandid;
 	}
+	strcpy(i386cpuid.cpu_vendor, np2cfg.cpu_vendor);
 	strcpy(i386cpuid.cpu_brandstring, np2cfg.cpu_brandstring);
 
 	// BrandID自動設定（過去バージョンとの互換維持用）

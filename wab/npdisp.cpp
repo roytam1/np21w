@@ -194,7 +194,8 @@ static void trace_fmt_exOGL(const char* fmt, ...)
 #define	TRACEOUTOGL(s)	(void)s
 #endif
 
-static void npdisp_releaseScreen(bool resize = false);
+static void npdisp_releaseScreen(bool resize = false, bool preserveCursor = false);
+static void npdisp_createScreen(bool resize, bool preserveCursor);
 static void npdisp_createStockGdiObjects(void);
 static void npdisp_bitmap_gc_collect(void);
 static bool npdisp_brush_gc_collect(void);
@@ -384,6 +385,9 @@ static void npdisp_func_NP2Initialize(UINT16 dpiX, UINT16 dpiY, UINT16 width, UI
 {
 	bool resize = npdisp.enabled && npdisp.active;
 	npdisp_gdi_gc_clear();
+
+	npdisp.gdiInfoAddr = 0;
+	npdisp.pDeviceAddr = 0;
 
 	// 表示モード変更時はscanoutを固定GDI primaryへ戻す。
 	npdisp.mm_ddScanoutOffset = 0;
@@ -746,6 +750,7 @@ static UINT16 npdisp_func_Enable(UINT32 lpDevInfoAddr, UINT16 wStyle, UINT32 lpD
 			npdisp_readMemory(&devInfo, lpDevInfoAddr, sizeof(devInfo));
 			retValue = npdisp_func_Enable_PDEVICE(&devInfo, wStyle, lpDestDevType, lpOutputFile, lpDataAddr ? &data : NULL);
 			npdisp_writeMemory(&devInfo, lpDevInfoAddr, sizeof(devInfo));
+			npdisp.pDeviceAddr = lpDevInfoAddr;
 			npdisp_createScreen();
 			npdisp_createStockGdiObjects();
 			if (npdisp.mm_bmpinfoAddr) {
@@ -773,6 +778,7 @@ static UINT16 npdisp_func_Enable(UINT32 lpDevInfoAddr, UINT16 wStyle, UINT32 lpD
 			npdisp_readMemory(&gdiInfo, lpDevInfoAddr, sizeof(gdiInfo));
 			retValue = npdisp_func_Enable_GDIINFO(&gdiInfo, wStyle, lpDestDevType, lpOutputFile, lpDataAddr ? &data : NULL);
 			npdisp_writeMemory(&gdiInfo, lpDevInfoAddr, sizeof(gdiInfo));
+			npdisp.gdiInfoAddr = lpDevInfoAddr;
 			TRACEOUT(("Enable GDIINFO"));
 			break;
 		}
@@ -789,6 +795,7 @@ static UINT16 npdisp_func_ReEnable(UINT32 lpPDeviceAddr, UINT32 lpGDIInfoAddr)
 		npdisp_readMemory(&gdiInfo, lpGDIInfoAddr, sizeof(gdiInfo));
 		npdisp_func_Enable_GDIINFO(&gdiInfo, 1, NULL, NULL, NULL);
 		npdisp_writeMemory(&gdiInfo, lpGDIInfoAddr, sizeof(gdiInfo));
+		npdisp.gdiInfoAddr = lpGDIInfoAddr;
 	}
 	if (lpPDeviceAddr) {
 		NPDISP_PDEVICE devInfo;
@@ -796,6 +803,7 @@ static UINT16 npdisp_func_ReEnable(UINT32 lpPDeviceAddr, UINT32 lpGDIInfoAddr)
 		if (*((UINT16*)&devInfo) == NPDISP_DEVTYPE) npdisp_readMemory(&devInfo, lpPDeviceAddr, sizeof(devInfo));
 		npdisp_func_Enable_PDEVICE(&devInfo, 0, NULL, NULL, NULL);
 		npdisp_writeMemory(&devInfo, lpPDeviceAddr, sizeof(devInfo));
+		npdisp.pDeviceAddr = lpPDeviceAddr;
 		npdisp_createScreen(npdisp.enabled && npdisp.active);
 		npdisp_createStockGdiObjects();
 		if (npdisp.mm_bmpinfoAddr) {
@@ -1002,6 +1010,8 @@ static void npdisp_func_Disable(UINT32 lpDestDevAddr)
 		npdisp.active = 0;
 		np2wab.relaystateext = 0;
 		np2wab_setRelayState(np2wab.relaystateint | np2wab.relaystateext);
+		npdisp.gdiInfoAddr = 0;
+		npdisp.pDeviceAddr = 0;
 	}
 }
 
@@ -1820,6 +1830,105 @@ static UINT32 npdisp_func_RealizeObject(UINT32 lpDestDevAddr, UINT16 wStyle, UIN
 	return retValue;
 }
 
+static bool npdisp_canResizeDisplay()
+{
+    return npdisp.enabled && npdisp.active &&
+           !npdisp.isWin9x && !npdisp.w2kLfb &&
+           npdisp.gdiInfoAddr && npdisp.pDeviceAddr;
+}
+
+static UINT16 npdisp_func_Control_Resize(UINT32 lpDestDevAddr, const NPDISP_PDEVICE& destDev, UINT32 lpInDataAddr, UINT32 lpOutDataAddr)
+{
+	NPDISP_RESIZE_REQUEST request;
+	NPDISP_GDIINFO gdiInfo;
+	NPDISP_RESIZE_INFO resizeInfo;
+	const UINT16 bpp = npdisp.bpp;
+	const UINT16 dibBpp = bpp == 15 ? 16 : bpp;
+	const UINT16 oldPitch = ((npdisp.width * bpp + 31) / 32) * 4;
+
+	// 解像度変更が可能な状態か確認
+	if (!npdisp_canResizeDisplay()) return 0;
+
+	// 入出力先の確認
+	if (lpDestDevAddr != npdisp.pDeviceAddr || !lpOutDataAddr) return 0;
+
+	// MAGIC確認
+	if (!npdisp_readMemory(&request, lpInDataAddr, sizeof(request))) return 0;
+	if (request.magic != NPDISP_RESIZE_MAGIC) return 0;
+
+	// 現在の解像度との整合性確認
+	if (request.oldWidth != npdisp.width || request.oldHeight != npdisp.height) return 0;
+
+	// 変更先の解像度の範囲確認
+	if (request.newWidth < 160 || request.newWidth > WAB_MAX_WIDTH ||
+		request.newHeight < 100 || request.newHeight > WAB_MAX_HEIGHT) return 0;
+
+	// GDIINFOの読み込み
+	if (!npdisp_readMemory(&gdiInfo, npdisp.gdiInfoAddr, sizeof(gdiInfo))) return 0;
+
+	// PDEVICEのType確認
+	if (destDev.dibe.deType != NPDISP_DEVTYPE) return 0;
+
+	// PDEVICEおよびGDIINFOの解像度の整合性確認
+	if (destDev.dibe.deWidth != request.oldWidth || destDev.dibe.deHeight != request.oldHeight) return 0;
+	if (gdiInfo.dpHorzRes != request.oldWidth || gdiInfo.dpVertRes != request.oldHeight) return 0;
+
+	resizeInfo.gdiInfoAddr = npdisp.gdiInfoAddr;
+	resizeInfo.pDeviceAddr = lpDestDevAddr;
+	resizeInfo.bmpInfoAddr = npdisp.mm_bmpinfoAddr;
+	resizeInfo.bpp = bpp;
+	resizeInfo.dibBpp = dibBpp;
+	resizeInfo.oldPitch = oldPitch;
+	resizeInfo.newPitch = ((request.newWidth * bpp + 31) / 32) * 4;
+	resizeInfo.gdiInfo = gdiInfo;
+
+	// QUERYでは現在の情報を返す
+	if (request.operation == NPDISP_RESIZE_QUERY) {
+		TRACEOUT(("NPDISP NP2RESIZE query %ux%u bpp=%u GDI=%08x PDEV=%08x BMI=%08x",
+			request.oldWidth, request.oldHeight, bpp, resizeInfo.gdiInfoAddr, resizeInfo.pDeviceAddr, resizeInfo.bmpInfoAddr));
+		return npdisp_writeMemory(&resizeInfo, lpOutDataAddr, sizeof(resizeInfo)) ? 1 : 0;
+	}
+
+	// APPLY以外は受け付けない
+	if (request.operation != NPDISP_RESIZE_APPLY) return 0;
+
+	// QUERYで取得したアドレスとの整合性確認
+	if (request.gdiInfoAddr != resizeInfo.gdiInfoAddr || request.pDeviceAddr != resizeInfo.pDeviceAddr || request.bmpInfoAddr != resizeInfo.bmpInfoAddr) return 0;
+
+	// 解像度が変わらない場合は何もしない
+	if (request.newWidth == request.oldWidth && request.newHeight == request.oldHeight) return 0;
+
+	// 解像度変更およびGDIINFOの生成
+	npdisp.width = request.newWidth;
+	npdisp.height = request.newHeight;
+	npdisp_func_Enable_GDIINFO(&resizeInfo.gdiInfo, 1, NULL, NULL, NULL);
+
+	// lpOutDataAddrへ変更後の情報を返す
+	if (!npdisp_writeMemory(&resizeInfo, lpOutDataAddr, sizeof(resizeInfo))) {
+		// 書き込みに失敗した場合は解像度を戻す
+		npdisp.width = request.oldWidth;
+		npdisp.height = request.oldHeight;
+		return 0;
+	}
+
+	// 画面再生成
+	npdisp_createScreen(true, true);
+	if (!npdispwin.hdc || !npdispwin.pBits || !npdispwin.pBitsShadow || !npdispwin.pBitsBltBuf) return 0;
+	npdisp_createStockGdiObjects();
+
+	np2wab.realWidth = 0; // Force Reset
+	np2wab.realHeight = 0; // Force Reset
+	np2wab.relaystateext = 3;
+	np2wab_setRelayState(np2wab.relaystateint | np2wab.relaystateext);
+	npdisp_setDirtyAll();
+	npdisp.updated = 1;
+
+	TRACEOUT(("NPDISP NP2RESIZE %ux%u -> %ux%u bpp=%u",
+		request.oldWidth, request.oldHeight, request.newWidth, request.newHeight, bpp));
+
+	return 1;
+}
+
 static UINT16 npdisp_func_Control(UINT32 lpDestDevAddr, UINT16 wFunction, UINT32 lpInDataAddr, UINT32 lpOutDataAddr)
 {
 	UINT16 retValue = 0;
@@ -1827,7 +1936,7 @@ static UINT16 npdisp_func_Control(UINT32 lpDestDevAddr, UINT16 wFunction, UINT32
 		wFunction, lpDestDevAddr, lpInDataAddr, lpOutDataAddr, npdisp.isWin9x ? 1 : 0, npdisp.mm_dciEnable ? 1 : 0));
 	if (lpDestDevAddr) {
 		NPDISP_PDEVICE destDev;
-		npdisp_readMemory(&destDev, lpDestDevAddr, sizeof(destDev));
+		const bool destDevValid = npdisp_readMemory(&destDev, lpDestDevAddr, sizeof(destDev)) != 0;
 		TRACEOUT11(("NPDISP11 PDEV type=%04x size=%ux%u pitch=%u planes=%u bpp=%u flags=%04x ver=%04x bits=%04x:%08x bmi=%08x",
 			destDev.dibe.deType, destDev.dibe.deWidth, destDev.dibe.deHeight, destDev.dibe.deWidthBytes,
 			destDev.dibe.dePlanes, destDev.dibe.deBitsPixel, destDev.dibe.deFlags, destDev.dibe.deVersion,
@@ -1837,6 +1946,11 @@ static UINT16 npdisp_func_Control(UINT32 lpDestDevAddr, UINT16 wFunction, UINT32
 		{
 			UINT16 escNum = npdisp_readMemory16(lpInDataAddr);
 			switch (escNum) {
+			case NPDISP_CONTROL_NP2RESIZE:
+			{
+				retValue = (destDevValid && npdisp_canResizeDisplay() && lpDestDevAddr == npdisp.pDeviceAddr) ? 1 : 0;
+				break;
+			}
 			case NPDISP_CONTROL_QUERYESCSUPPORT: // QUERYESCSUPPORTは必ずサポート
 			{
 				retValue = 1;
@@ -1892,6 +2006,11 @@ static UINT16 npdisp_func_Control(UINT32 lpDestDevAddr, UINT16 wFunction, UINT32
 				oglQueryEscTraceCount++;
 			}
 #endif
+			break;
+		}
+		case NPDISP_CONTROL_NP2RESIZE:
+		{
+			if (destDevValid) retValue = npdisp_func_Control_Resize(lpDestDevAddr, destDev, lpInDataAddr, lpOutDataAddr);
 			break;
 		}
 #if defined(SUPPORT_NPDISP_D3D) && defined(SUPPORT_NPDISP_GL)
@@ -5173,6 +5292,8 @@ static void npdisp_func_WEP()
 	npdisp.active = 0;
 	np2wab.relaystateext = 0;
 	np2wab_setRelayState(np2wab.relaystateint | np2wab.relaystateext);
+	npdisp.gdiInfoAddr = 0;
+	npdisp.pDeviceAddr = 0;
 	npdisp.mm_ddScanoutOffset = 0;
 	npdisp.mm_ddLastScanoutOffset = 0;
 	npdisp.mm_ddPendingFlipOffset = 0;
@@ -6609,8 +6730,8 @@ static void npdisp_createStockGdiObjects(void)
 	}
 }
 
-static void npdisp_releaseScreen(bool resize) {
-	npdisp_cursorAlpha = false;
+static void npdisp_releaseScreen(bool resize, bool preserveCursor) {
+	if (!preserveCursor) npdisp_cursorAlpha = false;
 #if defined(SUPPORT_NPDISP_NEWFONTSEG)
 	/* Guest GDI may rebuild physical font segments whenever the display device is recreated. */
 	npdisp_newfont_reset();
@@ -6680,17 +6801,19 @@ static void npdisp_releaseScreen(bool resize) {
 		npdispwin.hFont = NULL;
 		npdispwin.hOldhFont = NULL;
 
-		if (npdisp.cursorBpp <= 1) {
-			// 1bppは自前mallocなのでfreeする
-			if (npdispwin.pBitsCursor) {
-				free(npdispwin.pBitsCursor);
+		if (!preserveCursor) {
+			if (npdisp.cursorBpp <= 1) {
+				// 1bppは自前mallocなのでfreeする
+				if (npdispwin.pBitsCursor) {
+					free(npdispwin.pBitsCursor);
+				}
+				if (npdispwin.pBitsCursorMask) {
+					free(npdispwin.pBitsCursorMask);
+				}
 			}
-			if (npdispwin.pBitsCursorMask) {
-				free(npdispwin.pBitsCursorMask);
-			}
+			npdispwin.pBitsCursor = NULL;
+			npdispwin.pBitsCursorMask = NULL;
 		}
-		npdispwin.pBitsCursor = NULL;
-		npdispwin.pBitsCursorMask = NULL;
 
 		for (int i = 0; i < NELEMENTS(npdispwin.hdcCache); i++) {
 			if (npdispwin.hdcCache[i]) {
@@ -6699,39 +6822,44 @@ static void npdisp_releaseScreen(bool resize) {
 			}
 		}
 
-		if (npdispwin.hdcCursor) {
-			if (npdispwin.hBmpCursor) {
-				SelectObject(npdispwin.hdcCursor, npdispwin.hOldBmpCursor);
-				DeleteObject(npdispwin.hBmpCursor);
-				npdispwin.hBmpCursor = NULL;
+		if (!preserveCursor) {
+			if (npdispwin.hdcCursor) {
+				if (npdispwin.hBmpCursor) {
+					SelectObject(npdispwin.hdcCursor, npdispwin.hOldBmpCursor);
+					DeleteObject(npdispwin.hBmpCursor);
+					npdispwin.hBmpCursor = NULL;
+				}
+				DeleteDC(npdispwin.hdcCursor);
+				npdispwin.hdcCursor = NULL;
 			}
-			DeleteDC(npdispwin.hdcCursor);
-			npdispwin.hdcCursor = NULL;
-		}
-		if (npdispwin.hdcCursorMask) {
-			if (npdispwin.hBmpCursorMask) {
-				SelectObject(npdispwin.hdcCursorMask, npdispwin.hOldBmpCursorMask);
-				DeleteObject(npdispwin.hBmpCursorMask);
-				npdispwin.hBmpCursorMask = NULL;
+			if (npdispwin.hdcCursorMask) {
+				if (npdispwin.hBmpCursorMask) {
+					SelectObject(npdispwin.hdcCursorMask, npdispwin.hOldBmpCursorMask);
+					DeleteObject(npdispwin.hBmpCursorMask);
+					npdispwin.hBmpCursorMask = NULL;
+				}
+				DeleteDC(npdispwin.hdcCursorMask);
+				npdispwin.hdcCursorMask = NULL;
 			}
-			DeleteDC(npdispwin.hdcCursorMask);
-			npdispwin.hdcCursorMask = NULL;
+			npdisp.cursorHotSpotX = 0;
+			npdisp.cursorHotSpotY = 0;
+			npdisp.cursorWidth = 0;
+			npdisp.cursorHeight = 0;
 		}
-		npdisp.cursorHotSpotX = 0;
-		npdisp.cursorHotSpotY = 0;
-		npdisp.cursorWidth = 0;
-		npdisp.cursorHeight = 0;
 
 		npdisp.mm_screenPtr = NULL;
 		npdisp.mm_screenSize = 0;
 	}
 }
 void npdisp_createScreen(bool resize) {
+	npdisp_createScreen(resize, false);
+}
+static void npdisp_createScreen(bool resize, bool preserveCursor) {
 	const int width = npdisp.width;
 	const int height = npdisp.height;
 	int i;
 
-	npdisp_releaseScreen(resize);
+	npdisp_releaseScreen(resize, preserveCursor);
 
 	HDC hdcScreen = GetDC(NULL);
 	npdispwin.hdc = CreateCompatibleDC(hdcScreen);
@@ -6860,8 +6988,9 @@ void npdisp_createScreen(bool resize) {
 	npdispwin.rectShadow.top = 0;
 	npdispwin.rectShadow.bottom = 0;
 
-	npdispwin.hdcCursor = CreateCompatibleDC(NULL);
-	npdispwin.hdcCursorMask = CreateCompatibleDC(NULL);
+	if (!preserveCursor || !npdispwin.hdcCursor) npdispwin.hdcCursor = CreateCompatibleDC(NULL);
+	if (!preserveCursor || !npdispwin.hdcCursorMask) npdispwin.hdcCursorMask = CreateCompatibleDC(NULL);
+	if (preserveCursor) SetRectEmpty(&npdispwin.lastCursorRect);
 
 	BitBlt(npdispwin.hdcShadow, 0, 0, npdisp.width, npdisp.height, npdispwin.hdc, 0, 0, BLACKNESS);
 	BitBlt(npdispwin.hdcBltBuf, 0, 0, npdisp.width, npdisp.height, npdispwin.hdc, 0, 0, BLACKNESS);
@@ -7007,6 +7136,8 @@ void npdisp_reset(const NP2CFG* pConfig)
 #else
 	npdisp.w2kLfb = 0;
 #endif
+	npdisp.gdiInfoAddr = 0;
+	npdisp.pDeviceAddr = 0;
 
 	npdisp.mm_vramPhysicalAddr = 0;
 	npdisp.mm_screenPtr = NULL;
@@ -7358,10 +7489,14 @@ int npdisp_sfsave(STFLAGH sfh, const SFENTRY* tbl)
 
 int npdisp_sfload(STFLAGH sfh, const SFENTRY* tbl)
 {
-	npdisp_gdi_gc_clear();
 	int	sfVersion = 0;
 	int statLen = 0;
 	int	ret = STATFLAG_SUCCESS;
+
+	npdisp_gdi_gc_clear();
+
+	npdisp.gdiInfoAddr = 0;
+	npdisp.pDeviceAddr = 0;
 
 	// 画面など解放
 #if defined(SUPPORT_NPDISP_D3D)
@@ -7414,6 +7549,11 @@ int npdisp_sfload(STFLAGH sfh, const SFENTRY* tbl)
 		readBufLen += npdisplen;
 		memset(&npdisp, 0, sizeof(npdisp));
 		memcpy(&npdisp, &(temp[0]), min(sizeof(npdisp), npdisplen));
+		// 保険　不正アドレス格納防止
+		if (npdisplen < offsetof(NPDISP, pDeviceAddr) + sizeof(npdisp.pDeviceAddr)) {
+			npdisp.gdiInfoAddr = 0;
+			npdisp.pDeviceAddr = 0;
+		}
 		accelerationRestored = (npdisplen >= offsetof(NPDISP, acceleration) + sizeof(npdisp.acceleration));
 	}
 	else {
@@ -8028,6 +8168,8 @@ int npdisp_sfload(STFLAGH sfh, const SFENTRY* tbl)
 	return(ret);
 
 error:
+	npdisp.gdiInfoAddr = 0;
+	npdisp.pDeviceAddr = 0;
 
 #if defined(SUPPORT_NPDISP_D3D)
 	npdisp_d3d_reset();

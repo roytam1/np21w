@@ -620,6 +620,8 @@
 #define IDS_CPU_80286					32040
 #define IDS_CPU_80386                   32041
 #define IDS_CPU_NEKOPRO                 32049
+#define IDS_CPU_NEKOPRO_AMD             32050
+#define IDS_CPU_NEKOPRO_INTEL           32051
 #define IDS_RENDERER_DIRECTDRAW         32100
 #define IDS_RENDERER_DIRECT3D           32101
 #define IDS_RENDERER_IMODE_NN           32110

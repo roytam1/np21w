@@ -33,6 +33,8 @@ extern "C" {
 /* info of instruction */
 extern UINT8 insttable_info[256];
 
+void insttable_set_cpu_features(void);
+
 /* table of instruction */
 extern void (*insttable_1byte[2][256])(void);
 extern void (*insttable_1byte_repfunc[2][256])(int reptype);

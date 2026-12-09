@@ -287,8 +287,6 @@ void scrnmng_querypalette(void) {
 
 RGB16 scrnmng_makepal16(RGB32 pal32) {
 	
-	if(scrnmng_UIthreadID != GetCurrentThreadId()) return 0; // 別のスレッドからのアクセスは不可
-
 #ifdef SUPPORT_SCRN_DIRECT3D
 	if(scrnmng_current_drawtype==DRAWTYPE_INVALID) {return 0;}
 	if(scrnmng_current_drawtype==DRAWTYPE_DIRECT3D){

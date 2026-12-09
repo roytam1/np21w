@@ -1411,23 +1411,30 @@ static void OnCommand(HWND hWnd, WPARAM wParam)
 			changescreen((g_scrnmode & (~SCRNMODE_ROTATEMASK)) | SCRNMODE_ROTATERIGHT);
 			break;
 
-		case IDM_DISPSYNC:
-			np2cfg.DISPSYNC = !np2cfg.DISPSYNC;
+		case IDM_CAPTURE_START:
+		case IDM_CAPTURE_END:
+			np2cfg.DISPSYNC = (uID == IDM_CAPTURE_END) ? 1 : 0;
 			update |= SYS_UPDATECFG;
 			break;
 
-		case IDM_RASTER:
-			np2cfg.RASTER = !np2cfg.RASTER;
-			if (np2cfg.RASTER)
-			{
-				changescreen(g_scrnmode | SCRNMODE_HIGHCOLOR);
+		case IDM_SCANMODE_BULK:
+		case IDM_SCANMODE_PALETTES:
+		case IDM_SCANMODE_SCANLINES:
+		{
+			const UINT8 mode = (uID == IDM_SCANMODE_BULK) ? SCANMODE_BULK :
+				(uID == IDM_SCANMODE_PALETTES) ? SCANMODE_PALETTES : SCANMODE_SCANLINES;
+			if (np2cfg.SCANMODE != mode) {
+				np2cfg.SCANMODE = mode;
+				if (mode != SCANMODE_BULK) {
+					changescreen(g_scrnmode | SCRNMODE_HIGHCOLOR);
+				}
+				else {
+					changescreen(g_scrnmode & (~SCRNMODE_HIGHCOLOR));
+				}
+				update |= SYS_UPDATECFG;
 			}
-			else
-			{
-				changescreen(g_scrnmode & (~SCRNMODE_HIGHCOLOR));
-			}
-			update |= SYS_UPDATECFG;
 			break;
+		}
 
 		case IDM_NOWAIT:
 			np2oscfg.NOWAIT = !np2oscfg.NOWAIT;
@@ -4181,7 +4188,7 @@ void loadNP2INI(const OEMCHAR *fname){
 	{
 		g_scrnmode |= SCRNMODE_FULLSCREEN;
 	}
-	if (np2cfg.RASTER) {
+	if (np2cfg.SCANMODE != SCANMODE_BULK) {
 		g_scrnmode |= SCRNMODE_HIGHCOLOR;
 	}
 	if (scrnmng_create(g_scrnmode) != SUCCESS) {
@@ -4642,7 +4649,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInst,
 	{
 		g_scrnmode |= SCRNMODE_FULLSCREEN;
 	}
-	if (np2cfg.RASTER) {
+	if (np2cfg.SCANMODE != SCANMODE_BULK) {
 		g_scrnmode |= SCRNMODE_HIGHCOLOR;
 	}
 	if (scrnmng_create(g_scrnmode) != SUCCESS) {

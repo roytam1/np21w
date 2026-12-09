@@ -22,6 +22,10 @@ extern	UINT8	np2_tram[SURFACE_SIZE];
 extern	UINT8	np2_vram[2][SURFACE_SIZE];
 
 void scrndraw_initialize(void);
+BOOL scrndraw_scanline_begin(void);
+void scrndraw_scanline_capture(UINT y);
+void scrndraw_scanline_end(void);
+void scrndraw_scanline_release(void);
 void scrndraw_changepalette(void);
 UINT8 scrndraw_draw(UINT8 update);
 void scrndraw_redraw(void);

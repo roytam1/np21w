@@ -93,6 +93,8 @@ static GtkActionEntry menu_entries[] = {
 { "FDDMenu",      NULL, "FDD",      NULL, NULL, NULL },
 { "HardDiskMenu", NULL, "HardDisk", NULL, NULL, NULL },
 { "ScreenMenu",   NULL, "Screen",   NULL, NULL, NULL },
+{ "CaptureTimingMenu", NULL, "Frame update timing", NULL, NULL, NULL },
+{ "ScanlineModeMenu", NULL, "Rendering mode", NULL, NULL, NULL },
 { "DeviceMenu",   NULL, "Device",   NULL, NULL, NULL },
 { "OtherMenu",    NULL, "Other",    NULL, NULL, NULL },
 { "StatMenu",     NULL, "Stat",     NULL, NULL, NULL },
@@ -179,7 +181,6 @@ static const guint n_menu_entries = G_N_ELEMENTS(menu_entries);
 
 /* Toggle */
 static void cb_clockdisp(GtkToggleAction *action, gpointer user_data);
-static void cb_dispvsync(GtkToggleAction *action, gpointer user_data);
 static void cb_framedisp(GtkToggleAction *action, gpointer user_data);
 static void cb_jastsound(GtkToggleAction *action, gpointer user_data);
 static void cb_joyrapid(GtkToggleAction *action, gpointer user_data);
@@ -188,7 +189,6 @@ static void cb_keydisplay(GtkToggleAction *action, gpointer user_data);
 static void cb_mousemode(GtkToggleAction *action, gpointer user_data);
 static void cb_mouserapid(GtkToggleAction *action, gpointer user_data);
 static void cb_nowait(GtkToggleAction *action, gpointer user_data);
-static void cb_realpalettes(GtkToggleAction *action, gpointer user_data);
 static void cb_s98logging(GtkToggleAction *action, gpointer user_data);
 static void cb_seeksound(GtkToggleAction *action, gpointer user_data);
 static void cb_softkeyboard(GtkToggleAction *action, gpointer user_data);
@@ -199,7 +199,6 @@ static void cb_xshiftkey(GtkToggleAction *action, gpointer user_data);
 
 static GtkToggleActionEntry togglemenu_entries[] = {
 { "clockdisp",    NULL, "_Clock disp",        NULL, NULL, G_CALLBACK(cb_clockdisp), FALSE },
-{ "dispvsync",    NULL, "_Disp Vsync",        NULL, NULL, G_CALLBACK(cb_dispvsync), FALSE },
 { "framedisp",    NULL, "_Frame disp",        NULL, NULL, G_CALLBACK(cb_framedisp), FALSE },
 { "jastsound",    NULL, "_Jast sound",        NULL, NULL, G_CALLBACK(cb_jastsound), FALSE },
 { "joyrapid",     NULL, "Joy _rapid",         NULL, NULL, G_CALLBACK(cb_joyrapid), FALSE },
@@ -208,7 +207,6 @@ static GtkToggleActionEntry togglemenu_entries[] = {
 { "mousemode",    NULL, "_Mouse mode",        NULL, NULL, G_CALLBACK(cb_mousemode), FALSE },
 { "mouserapid",   NULL, "_Mouse rapid",       NULL, NULL, G_CALLBACK(cb_mouserapid), FALSE },
 { "nowait",       NULL, "_No wait",           NULL, NULL, G_CALLBACK(cb_nowait), FALSE },
-{ "realpalettes", NULL, "Real _palettes",     NULL, NULL, G_CALLBACK(cb_realpalettes), FALSE },
 { "s98logging",   NULL, "_S98 logging",       NULL, NULL, G_CALLBACK(cb_s98logging), FALSE },
 { "seeksound",    NULL, "_Seek sound",        NULL, NULL, G_CALLBACK(cb_seeksound), FALSE },
 { "softkeyboard", NULL, "S_oftware keyboard", NULL, NULL, G_CALLBACK(cb_softkeyboard), FALSE },
@@ -220,6 +218,19 @@ static GtkToggleActionEntry togglemenu_entries[] = {
 static const guint n_togglemenu_entries = G_N_ELEMENTS(togglemenu_entries);
 
 /* Radio */
+static GtkRadioActionEntry capture_timing_entries[] = {
+{ "capturestart", NULL, "At display start", NULL, NULL, 0 },
+{ "captureend", NULL, "At display end", NULL, NULL, 1 },
+};
+static const guint n_capture_timing_entries = G_N_ELEMENTS(capture_timing_entries);
+
+static GtkRadioActionEntry scanmode_entries[] = {
+{ "scanbulk", NULL, "Per frame", NULL, NULL, SCANMODE_BULK },
+{ "scanpalettes", NULL, "Per scanline (palette only)", NULL, NULL, SCANMODE_PALETTES },
+{ "scanlines", NULL, "Per scanline", NULL, NULL, SCANMODE_SCANLINES },
+};
+static const guint n_scanmode_entries = G_N_ELEMENTS(scanmode_entries);
+
 static GtkRadioActionEntry framerate_entries[] = {
 { "autoframe", NULL, "_Auto frame", NULL, NULL, 0 },
 { "fullframe", NULL, "_Full frame", NULL, NULL, 1 },
@@ -313,6 +324,8 @@ static void cb_beepvol(gint idx);
 static void cb_f11key(gint idx);
 static void cb_f12key(gint idx);
 static void cb_framerate(gint idx);
+static void cb_capture_timing(gint idx);
+static void cb_scanmode(gint idx);
 static void cb_joykey(gint idx);
 static void cb_memory(gint idx);
 static void cb_rotate(gint idx);
@@ -329,6 +342,8 @@ static const struct {
 	{ f11key_entries, G_N_ELEMENTS(f11key_entries), cb_f11key },
 	{ f12key_entries, G_N_ELEMENTS(f12key_entries), cb_f12key },
 	{ framerate_entries, G_N_ELEMENTS(framerate_entries), cb_framerate },
+	{ capture_timing_entries, G_N_ELEMENTS(capture_timing_entries), cb_capture_timing },
+	{ scanmode_entries, G_N_ELEMENTS(scanmode_entries), cb_scanmode },
 	{ joykey_entries, G_N_ELEMENTS(joykey_entries), cb_joykey },
 	{ memory_entries, G_N_ELEMENTS(memory_entries), cb_memory },
 	{ rotate_entries, G_N_ELEMENTS(rotate_entries), cb_rotate },
@@ -390,8 +405,15 @@ static const gchar *ui_info =
 "   <menuitem action='leftrotate'/>\n"
 "   <menuitem action='rightrotate'/>\n"
 "   <separator/>\n"
-"   <menuitem action='dispvsync'/>\n"
-"   <menuitem action='realpalettes'/>\n"
+"   <menu action='CaptureTimingMenu'>\n"
+"    <menuitem action='capturestart'/>\n"
+"    <menuitem action='captureend'/>\n"
+"   </menu>\n"
+"   <menu action='ScanlineModeMenu'>\n"
+"    <menuitem action='scanbulk'/>\n"
+"    <menuitem action='scanpalettes'/>\n"
+"    <menuitem action='scanlines'/>\n"
+"   </menu>\n"
 "   <menuitem action='nowait'/>\n"
 "   <menuitem action='autoframe'/>\n"
 "   <menuitem action='fullframe'/>\n"
@@ -1334,19 +1356,6 @@ cb_clockdisp(GtkToggleAction *action, gpointer user_data)
 }
 
 static void
-cb_dispvsync(GtkToggleAction *action, gpointer user_data)
-{
-	gboolean b = gtk_toggle_action_get_active(action);
-	gboolean f;
-
-	f = (np2cfg.DISPSYNC ? 1 : 0) ^ (b ? 1 : 0);
-	if (f) {
-		np2cfg.DISPSYNC = !np2cfg.DISPSYNC;
-		sysmng_update(SYS_UPDATECFG);
-	}
-}
-
-static void
 cb_framedisp(GtkToggleAction *action, gpointer user_data)
 {
 	gboolean b = gtk_toggle_action_get_active(action);
@@ -1455,19 +1464,6 @@ cb_nowait(GtkToggleAction *action, gpointer user_data)
 	if (f) {
 		np2oscfg.NOWAIT = !np2oscfg.NOWAIT;
 		sysmng_update(SYS_UPDATEOSCFG);
-	}
-}
-
-static void
-cb_realpalettes(GtkToggleAction *action, gpointer user_data)
-{
-	gboolean b = gtk_toggle_action_get_active(action);
-	gboolean f;
-
-	f = (np2cfg.RASTER ? 1 : 0) ^ (b ? 1 : 0);
-	if (f) {
-		np2cfg.RASTER = !np2cfg.RASTER;
-		sysmng_update(SYS_UPDATECFG);
 	}
 }
 
@@ -1744,6 +1740,35 @@ cb_soundboard(gint idx)
 }
 
 static void
+cb_capture_timing(gint idx)
+{
+	if (idx >= 0 && np2cfg.DISPSYNC != (UINT8)idx) {
+		np2cfg.DISPSYNC = (UINT8)idx;
+		sysmng_update(SYS_UPDATECFG);
+	}
+}
+
+static void
+set_capture_timing_sensitivity(void)
+{
+	GtkAction *start = gtk_action_group_get_action(menu_hdl.action_group, "capturestart");
+	GtkAction *end = gtk_action_group_get_action(menu_hdl.action_group, "captureend");
+	gboolean enabled = (np2cfg.SCANMODE != SCANMODE_SCANLINES);
+	if (start) gtk_action_set_sensitive(start, enabled);
+	if (end) gtk_action_set_sensitive(end, enabled);
+}
+
+static void
+cb_scanmode(gint idx)
+{
+	if (idx >= 0 && idx <= SCANMODE_SCANLINES && np2cfg.SCANMODE != (UINT8)idx) {
+		np2cfg.SCANMODE = (UINT8)idx;
+		set_capture_timing_sensitivity();
+		sysmng_update(SYS_UPDATECFG);
+	}
+}
+
+static void
 cb_radio(GtkRadioAction *action, GtkRadioAction *current, gpointer user_data)
 {
 	gint value = gtk_radio_action_get_current_value(action);
@@ -1917,8 +1942,15 @@ create_menu(void)
 	gtk_action_group_add_toggle_actions(menu_hdl.action_group,
 	    togglemenu_entries, n_togglemenu_entries, NULL);
 	for (i = 0; i < n_radiomenu_entries; i++) {
+		gint initial = 0;
+		if (radiomenu_entries[i].entry == capture_timing_entries) {
+			initial = np2cfg.DISPSYNC;
+		}
+		else if (radiomenu_entries[i].entry == scanmode_entries) {
+			initial = np2cfg.SCANMODE;
+		}
 		gtk_action_group_add_radio_actions(menu_hdl.action_group,
-		    radiomenu_entries[i].entry, radiomenu_entries[i].count, 0,
+		    radiomenu_entries[i].entry, radiomenu_entries[i].count, initial,
 		    G_CALLBACK(cb_radio), GINT_TO_POINTER(i));
 	}
 
@@ -1950,11 +1982,12 @@ create_menu(void)
 		}
 	}
 
-	xmenu_toggle_item(NULL, "dispvsync", np2cfg.DISPSYNC);
+	xmenu_select_item_by_index(NULL, capture_timing_entries, n_capture_timing_entries, np2cfg.DISPSYNC);
+	xmenu_select_item_by_index(NULL, scanmode_entries, n_scanmode_entries, np2cfg.SCANMODE);
+	set_capture_timing_sensitivity();
 	xmenu_toggle_item(NULL, "joyrapid", np2cfg.BTN_RAPID);
 	xmenu_toggle_item(NULL, "joyreverse", np2cfg.BTN_MODE);
 	xmenu_toggle_item(NULL, "mouserapid", np2cfg.MOUSERAPID);
-	xmenu_toggle_item(NULL, "realpalettes", np2cfg.RASTER);
 	xmenu_toggle_item(NULL, "seeksound", np2cfg.MOTOR);
 	xmenu_toggle_item(NULL, "xctrlkey", np2cfg.XSHIFT & 2);
 	xmenu_toggle_item(NULL, "xgrphkey", np2cfg.XSHIFT & 4);

@@ -11,6 +11,7 @@ extern "C" {
 
 void makegrph_initialize(void);
 void VRAMCALL makegrph(int page, int alldraw);
+void makegrph_scanline(int page, UINT y, UINT8 *dst);
 
 #ifdef __cplusplus
 }

@@ -1155,8 +1155,17 @@ BEGIN
         MENUITEM "左旋轉(&L)",               IDM_ROLLEFT
         MENUITEM "右旋轉(&R)",              IDM_ROLRIGHT
         MENUITEM SEPARATOR
-        MENUITEM "垂直同步時繪圖(&D)",                 IDM_DISPSYNC
-        MENUITEM "模擬多色調色盤(&P)",              IDM_RASTER
+        POPUP "畫格更新時機(&T)"
+        BEGIN
+            MENUITEM "顯示開始時(&S)", IDM_CAPTURE_START
+            MENUITEM "顯示結束時(&E)", IDM_CAPTURE_END
+        END
+        POPUP "渲染模式(&D)"
+        BEGIN
+            MENUITEM "按畫格(&F)", IDM_SCANMODE_BULK
+            MENUITEM "僅調色盤按掃描線(&P)", IDM_SCANMODE_PALETTES
+            MENUITEM "按掃描線(&S)", IDM_SCANMODE_SCANLINES
+        END
         MENUITEM SEPARATOR
         MENUITEM "CPU 無等待(&N)",                    IDM_NOWAIT
         MENUITEM "CPU 時脈穩定器(&C)",       IDM_CPUSTABILIZER

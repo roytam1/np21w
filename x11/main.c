@@ -268,7 +268,7 @@ main(int argc, char *argv[])
 	keystat_initialize();
 
 	scrnmode = 0;
-	if (np2cfg.RASTER) {
+	if (np2cfg.SCANMODE != SCANMODE_BULK) {
 		scrnmode |= SCRNMODE_HIGHCOLOR;
 	}
 	if (scrnmng_create(scrnmode) != SUCCESS)

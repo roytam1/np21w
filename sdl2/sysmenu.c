@@ -106,13 +106,17 @@ static void sys_cmd(MENUID id) {
 			diskdrv_setsxsi(0x23, NULL);
 			break;
 #endif
-		case MID_DISPSYNC:
-			np2cfg.DISPSYNC ^= 1;
+		case MID_CAPTURE_START:
+		case MID_CAPTURE_END:
+			np2cfg.DISPSYNC = (id == MID_CAPTURE_END) ? 1 : 0;
 			update |= SYS_UPDATECFG;
 			break;
 
-		case MID_RASTER:
-			np2cfg.RASTER ^= 1;
+		case MID_SCAN_BULK:
+		case MID_SCAN_PALETTES:
+		case MID_SCAN_SCANLINES:
+			np2cfg.SCANMODE = (id == MID_SCAN_BULK) ? SCANMODE_BULK :
+				(id == MID_SCAN_PALETTES) ? SCANMODE_PALETTES : SCANMODE_SCANLINES;
 			update |= SYS_UPDATECFG;
 			break;
 
@@ -469,8 +473,11 @@ BRESULT sysmenu_menuopen(UINT menutype, int x, int y) {
 
 	UINT8	b;
 
-	menusys_setcheck(MID_DISPSYNC, (np2cfg.DISPSYNC & 1));
-	menusys_setcheck(MID_RASTER, (np2cfg.RASTER & 1));
+	menusys_setcheck(MID_CAPTURE_START, (np2cfg.DISPSYNC == 0));
+	menusys_setcheck(MID_CAPTURE_END, (np2cfg.DISPSYNC != 0));
+	menusys_setcheck(MID_SCAN_BULK, (np2cfg.SCANMODE == SCANMODE_BULK));
+	menusys_setcheck(MID_SCAN_PALETTES, (np2cfg.SCANMODE == SCANMODE_PALETTES));
+	menusys_setcheck(MID_SCAN_SCANLINES, (np2cfg.SCANMODE == SCANMODE_SCANLINES));
 	menusys_setcheck(MID_NOWAIT, (np2oscfg.NOWAIT & 1));
 	b = np2oscfg.DRAW_SKIP;
 	menusys_setcheck(MID_AUTOFPS, (b == 0));

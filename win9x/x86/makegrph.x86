@@ -253,3 +253,140 @@ deldirty_lp:	and		[ebx], edx
 				popad
 				ret
 
+
+; ---------------------------------------------------------------------------
+; Real Scanlines: generate a single graphics scanline without dirty flags.
+; C calling convention: void makegrph_scanline(int page, UINT y, UINT8 *dst)
+; Uses the same 4-plane conversion table as makegrph(), but does not modify
+; vramupdate[] or the standard np2_vram[] frame buffer.
+; ---------------------------------------------------------------------------
+
+            align   16
+            global  _makegrph_scanline
+
+%define SL32_LR         (esp + 0)
+%define SL32_PITCH      (esp + 4)
+%define SL32_SECTION    (esp + 8)
+%define SL32_PAGE       (esp + 36)
+%define SL32_Y          (esp + 40)
+%define SL32_DST        (esp + 44)
+
+_makegrph_scanline:
+            push    ebx
+            push    esi
+            push    edi
+            push    ebp
+            sub     esp, 16
+
+            ; Clear all 1024 pixels of the destination line.
+            mov     edi, [SL32_DST]
+            xor     eax, eax
+            mov     ecx, SCRN_BUFWIDTH / 4
+            rep stosd
+
+            mov     ebx, [_dsync + dsync_t.grph_vbp]
+            cmp     dword [SL32_Y], ebx
+            jb      .done
+            cmp     ebx, [_dsync + dsync_t.grphymax]
+            jae     .done
+            mov     eax, [SL32_Y]
+            cmp     eax, [_dsync + dsync_t.grphymax]
+            jae     .done
+
+            movzx   eax, byte [GDC_S_CSRFORM]
+            and     eax, 1fh
+            inc     eax
+            mov     [SL32_LR], eax
+            mov     dword [SL32_SECTION], 0
+
+.section:
+            mov     ecx, [_dsync + dsync_t.grphymax]
+            sub     ecx, ebx
+            jbe     .done
+
+            ; On uPD72020, scroll sections 0/1 are repeated.
+            mov     eax, [SL32_SECTION]
+            cmp     byte [_np2cfg + np2cfg_t.uPD72020], 0
+            je      .four_sections
+            and     eax, 1
+            jmp     short .selected
+.four_sections:
+            and     eax, 3
+.selected:
+            shl     eax, 2
+            movzx   esi, word [GDC_S_SCROLL + eax]
+            shl     esi, 1
+            and     esi, 7fffh
+            movzx   edx, word [GDC_S_SCROLL + eax + 2]
+            movzx   ebp, byte [GDC_S_PITCH]
+            test    edx, 4000h
+            jnz     short .pitch_ready
+            shl     ebp, 1
+.pitch_ready:
+            and     ebp, 0feh
+            mov     [SL32_PITCH], ebp
+
+            and     edx, 3fffh
+            shr     edx, 4
+            jz      short .use_remaining
+            cmp     edx, ecx
+            jbe     short .length_ready
+.use_remaining:
+            mov     edx, ecx
+.length_ready:
+            mov     eax, ebx
+            add     eax, edx
+            cmp     [SL32_Y], eax
+            jb      short .found
+            add     ebx, edx
+            inc     dword [SL32_SECTION]
+            cmp     dword [SL32_SECTION], 512
+            jb      .section
+            jmp     .done
+
+.found:
+            mov     eax, [SL32_Y]
+            sub     eax, ebx
+            xor     edx, edx
+            div     dword [SL32_LR]
+            imul    eax, [SL32_PITCH]
+            add     esi, eax
+            and     esi, 7fffh
+
+            ; Select the graphics page without altering the 15-bit VRAM wrap.
+            mov     ebp, _mem
+            cmp     dword [SL32_PAGE], 0
+            je      short .page_ready
+            add     ebp, VRAM_STEP
+.page_ready:
+            mov     edi, [SL32_DST]
+            mov     ecx, SCRN_TXTWIDTH  ; convert all 1024 buffer pixels
+
+.pixels:
+            movzx   edx, byte [ebp + esi + VRAM0_B]
+            mov     eax, [_grph_table + edx * 8]
+            mov     ebx, [_grph_table + edx * 8 + 4]
+            movzx   edx, byte [ebp + esi + VRAM0_R]
+            or      eax, [_grph_table + edx * 8 + 0800h]
+            or      ebx, [_grph_table + edx * 8 + 0804h]
+            movzx   edx, byte [ebp + esi + VRAM0_G]
+            or      eax, [_grph_table + edx * 8 + 1000h]
+            or      ebx, [_grph_table + edx * 8 + 1004h]
+            movzx   edx, byte [ebp + esi + VRAM0_E]
+            or      eax, [_grph_table + edx * 8 + 1800h]
+            or      ebx, [_grph_table + edx * 8 + 1804h]
+            mov     [edi], eax
+            mov     [edi + 4], ebx
+            inc     esi
+            and     esi, 7fffh
+            add     edi, 8
+            dec     ecx
+            jnz     .pixels
+
+.done:
+            add     esp, 16
+            pop     ebp
+            pop     edi
+            pop     esi
+            pop     ebx
+            ret

@@ -1155,8 +1155,17 @@ BEGIN
         MENUITEM "&Left rotated",               IDM_ROLLEFT
         MENUITEM "&Right rotated",              IDM_ROLRIGHT
         MENUITEM SEPARATOR
-        MENUITEM "&Disp vsync",                 IDM_DISPSYNC
-        MENUITEM "Real &palettes",              IDM_RASTER
+        POPUP "Frame update &timing"
+        BEGIN
+            MENUITEM "At display &start", IDM_CAPTURE_START
+            MENUITEM "At display &end", IDM_CAPTURE_END
+        END
+        POPUP "Rendering mo&de"
+        BEGIN
+            MENUITEM "Per &frame", IDM_SCANMODE_BULK
+            MENUITEM "Per scanline (&palette only)", IDM_SCANMODE_PALETTES
+            MENUITEM "Per &scanline", IDM_SCANMODE_SCANLINES
+        END
         MENUITEM SEPARATOR
         MENUITEM "&No wait",                    IDM_NOWAIT
         MENUITEM "&CPU clock stabilizer",       IDM_CPUSTABILIZER

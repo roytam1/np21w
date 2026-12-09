@@ -37,6 +37,9 @@ void maketext_reset(void);
 UINT8 maketext_curblink(void);
 void maketext(int text_renewal);
 void maketext40(int text_renewal);
+void maketext_scanline_begin(void);
+void maketext_scanline_capture(UINT y, UINT8 *dst);
+void maketext_scanline_mono(UINT y, UINT8 *dst);
 
 #ifdef __cplusplus
 }

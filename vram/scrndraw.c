@@ -6,6 +6,8 @@
 #include	"sdraw.h"
 #include	"dispsync.h"
 #include	"palettes.h"
+#include	"makegrph.h"
+#include	"maketext.h"
 #ifdef SUPPORT_WAB
 #include	"wab/wab.h"
 #endif
@@ -15,6 +17,68 @@
 	UINT8	np2_tram[SURFACE_SIZE];
 	UINT8	np2_vram[2][SURFACE_SIZE];
 	UINT8	redrawpending = 0;
+
+/* このバッファはReal Scanlinesが有効な場合にだけ確保する。 */
+static UINT8 *scanline_vram = NULL;
+static UINT8 *scanline_tram = NULL;
+static UINT8 scanline_ready = 0;
+
+BOOL scrndraw_scanline_begin(void) {
+	if (!scanline_vram) {
+		scanline_vram = (UINT8 *)_MALLOC(SURFACE_SIZE, "real scanlines");
+		if (!scanline_vram) {
+			return(FALSE);
+		}
+	}
+	if (!scanline_tram) {
+		scanline_tram = (UINT8 *)_MALLOC(SURFACE_SIZE, "real scanlines text");
+		if (!scanline_tram) {
+			scrndraw_scanline_release();
+			return(FALSE);
+		}
+	}
+	ZeroMemory(scanline_vram, SURFACE_SIZE);
+	ZeroMemory(scanline_tram, SURFACE_SIZE);
+	maketext_scanline_begin();
+	scanline_ready = 0;
+	return(TRUE);
+}
+
+void scrndraw_scanline_capture(UINT y) {
+	if (!scanline_vram || y >= SURFACE_HEIGHT) {
+		return;
+	}
+	if (scanline_tram) {
+		maketext_scanline_capture(y, scanline_tram + y * SURFACE_WIDTH);
+	}
+	if ((gdcs.grphdisp & GDCSCRN_ENABLE) && (gdc.mode1 & 0x80)) {
+		UINT8 *dst = scanline_vram + y * SURFACE_WIDTH;
+		makegrph_scanline(gdcs.disp, y, dst);
+		if ((gdc.mode1 & 0x02) && (gdcs.textdisp & GDCSCRN_ENABLE)) {
+			maketext_scanline_mono(y, dst);
+		}
+	}
+	renewal_line[y] |= 0x80;
+}
+
+void scrndraw_scanline_end(void) {
+	if (scanline_vram) {
+		scanline_ready = 1;
+	}
+}
+
+void scrndraw_scanline_release(void) {
+	if (scanline_vram) {
+		scanline_ready = 0;
+		_MFREE(scanline_vram);
+		scanline_vram = NULL;
+	}
+	if (scanline_tram) {
+		_MFREE(scanline_tram);
+		scanline_tram = NULL;
+	}
+}
+
 
 
 static void updateallline(UINT32 update) {
@@ -33,6 +97,8 @@ void scrndraw_updateallline(void) {
 // ----
 
 void scrndraw_initialize(void) {
+
+	scrndraw_scanline_release();
 
 	ZeroMemory(np2_tram, sizeof(np2_tram));
 	ZeroMemory(np2_vram, sizeof(np2_vram));
@@ -226,29 +292,29 @@ const SDRAWFN	*sdrawfn;
 	switch(bit & 7) {
 		case 1:								// grph1
 			sdrawfn += 2;
-			sdraw.src = np2_vram[0];
+			sdraw.src = scanline_ready ? scanline_vram : np2_vram[0];
 			break;
 
 		case 2:								// grph2
 			sdrawfn += 2;
-			sdraw.src = np2_vram[1];
+			sdraw.src = scanline_ready ? scanline_vram : np2_vram[1];
 			break;
 
 		case 4:								// text
 			sdrawfn += 1;
-			sdraw.src = np2_tram;
+			sdraw.src = scanline_ready ? scanline_tram : np2_tram;
 			break;
 
 		case 5:								// text + grph1
 			sdrawfn += 3;
-			sdraw.src = np2_vram[0];
-			sdraw.src2 = np2_tram;
+			sdraw.src = scanline_ready ? scanline_vram : np2_vram[0];
+			sdraw.src2 = scanline_ready ? scanline_tram : np2_tram;
 			break;
 
 		case 6:								// text + grph2
 			sdrawfn += 3;
-			sdraw.src = np2_vram[1];
-			sdraw.src2 = np2_tram;
+			sdraw.src = scanline_ready ? scanline_vram : np2_vram[1];
+			sdraw.src2 = scanline_ready ? scanline_tram : np2_tram;
 			break;
 	}
 	sdraw.dst = surf->ptr;
@@ -257,7 +323,7 @@ const SDRAWFN	*sdrawfn;
 	sdraw.y = 0;
 	sdraw.xalign = surf->xalign;
 	sdraw.yalign = surf->yalign;
-	if (((gdc.analog & 3) != 1) || (palevent.events >= PALEVENTMAX)) {
+	if ((gdc.mode1 & 0x02) || ((gdc.analog & 3) != 1) || (palevent.events >= PALEVENTMAX)) {
 		(*(*sdrawfn))(&sdraw, height);
 	}
 	else {
@@ -268,6 +334,7 @@ sddr_exit2:
 	scrnmng_surfunlock(surf);
 
 sddr_exit1:
+	scanline_ready = 0;
 	return(ret);
 }
 

@@ -767,8 +767,11 @@
 #define IDM_ROLNORMAL                   40503
 #define IDM_ROLLEFT                     40504
 #define IDM_ROLRIGHT                    40505
-#define IDM_DISPSYNC                    40506
-#define IDM_RASTER                      40507
+#define IDM_CAPTURE_START               40506
+#define IDM_CAPTURE_END                 40541
+#define IDM_SCANMODE_BULK               40542
+#define IDM_SCANMODE_PALETTES           40507
+#define IDM_SCANMODE_SCANLINES          40540
 #define IDM_NOWAIT                      40508
 #define IDM_AUTOFPS                     40509
 #define IDM_60FPS                       40510

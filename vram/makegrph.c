@@ -452,3 +452,50 @@ void VRAMCALL makegrph(int page, int alldraw) {
 	}
 }
 
+
+
+/*
+ * Real Scanlines: 指定した時点のGDCスクロール設定とVRAMから1ラインだけ生成する。
+ * 従来のmakegrph()とvramupdate[]には触れない（通常描画への影響を避ける）。
+ * 現段階では640x400系の通常16色プレーン表示で使用する。
+ */
+void makegrph_scanline(int page, UINT y, UINT8 *dst) {
+	UINT line, top, lr, i, pos, vad, remain, pitch, delta, vc;
+	UINT32 *p;
+
+	ZeroMemory(dst, SURFACE_WIDTH);
+	top = dsync.grph_vbp;
+	if ((y < top) || (y >= dsync.grphymax)) {
+		return;
+	}
+	line = top;
+	lr = (gdc.s.para[GDC_CSRFORM] & 0x1f) + 1;
+	/* uPD72020ではスクロール領域0,1だけを反復する。 */
+	for (i = 0; (i < 512) && (line < dsync.grphymax); i++) {
+		pos = (i & (np2cfg.uPD72020 ? 1 : 3)) * 4;
+		vad = LOW15(LOADINTELWORD(gdc.s.para + GDC_SCROLL + pos) << 1);
+		remain = LOADINTELWORD(gdc.s.para + GDC_SCROLL + pos + 2);
+		pitch = gdc.s.para[GDC_PITCH];
+		if (!(remain & (1 << 14))) {
+			pitch <<= 1;
+		}
+		pitch &= 0xfe;
+		remain = LOW14(remain) >> 4;
+		if (!remain || remain > (dsync.grphymax - line)) {
+			remain = dsync.grphymax - line;
+		}
+		if (y < line + remain) {
+			delta = y - line;
+			vad = LOW15(vad + (delta / lr) * pitch);
+			vc = vad + (page ? VRAM_STEP : 0);
+			p = (UINT32 *)dst;
+			for (i = 0; i < TEXTXMAX; i++) {
+				GRPHDATASET(p, vc);
+				vc = (vc & ~0x7fff) | LOW15((vc & 0x7fff) + 1);
+				p += 2;
+			}
+			return;
+		}
+		line += remain;
+	}
+}

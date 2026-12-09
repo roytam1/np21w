@@ -251,3 +251,126 @@ makegrph:		sub			rsp, byte 72
 
 	ends
 
+
+; ---------------------------------------------------------------------------
+; Real Scanlines: one-line graphics conversion.
+; Windows x64 ABI: RCX = page, EDX = y, R8 = destination line.
+; Preserves all nonvolatile registers and the existing makegrph() fast path.
+; ---------------------------------------------------------------------------
+
+            align   16
+            global  makegrph_scanline
+
+makegrph_scanline:
+            push    rbx
+            push    rsi
+            push    rdi
+            push    rbp
+            push    r12
+            push    r13
+            push    r14
+            push    r15
+
+            mov     r14d, ecx               ; page
+            mov     r15d, edx               ; y
+            mov     rdi, r8                 ; destination
+            xor     eax, eax
+            mov     ecx, SCRN_BUFWIDTH / 8
+            rep stosq
+            sub     rdi, SCRN_BUFWIDTH
+
+            mov     ebx, [rel dsync + dsync_t.grph_vbp]
+            cmp     r15d, ebx
+            jb      .done
+            cmp     r15d, [rel dsync + dsync_t.grphymax]
+            jae     .done
+
+            lea     r11, [rel gdc]
+            movzx   r12d, byte [r11 + GDC_S_CSRFORM]
+            and     r12d, 1fh
+            inc     r12d
+            xor     r13d, r13d              ; scroll section counter
+
+.section:
+            mov     ecx, [rel dsync + dsync_t.grphymax]
+            sub     ecx, ebx
+            jbe     .done
+
+            mov     eax, r13d
+            cmp     byte [rel np2cfg + np2cfg_t.uPD72020], 0
+            je      .four_sections
+            and     eax, 1
+            jmp     short .selected
+.four_sections:
+            and     eax, 3
+.selected:
+            shl     eax, 2
+            movzx   esi, word [r11 + GDC_S_SCROLL + rax]
+            shl     esi, 1
+            and     esi, 7fffh
+            movzx   edx, word [r11 + GDC_S_SCROLL + rax + 2]
+            movzx   ebp, byte [r11 + GDC_S_PITCH]
+            test    edx, 4000h
+            jnz     short .pitch_ready
+            shl     ebp, 1
+.pitch_ready:
+            and     ebp, 0feh
+            and     edx, 3fffh
+            shr     edx, 4
+            jz      short .use_remaining
+            cmp     edx, ecx
+            jbe     short .length_ready
+.use_remaining:
+            mov     edx, ecx
+.length_ready:
+            lea     eax, [rbx + rdx]
+            cmp     r15d, eax
+            jb      short .found
+            add     ebx, edx
+            inc     r13d
+            cmp     r13d, 512
+            jb      .section
+            jmp     .done
+
+.found:
+            mov     eax, r15d
+            sub     eax, ebx
+            xor     edx, edx
+            div     r12d
+            imul    eax, ebp
+            add     esi, eax
+            and     esi, 7fffh
+
+            lea     r11, [rel mem]
+            test    r14d, r14d
+            jz      short .page_ready
+            add     r11, VRAM_STEP
+.page_ready:
+            lea     r10, [rel grph_table]
+            mov     ecx, SCRN_TXTWIDTH
+.pixels:
+            movzx   r9d, byte [r11 + rsi + VRAM0_B]
+            mov     rax, [r10 + r9 * 8]
+            movzx   r9d, byte [r11 + rsi + VRAM0_R]
+            or      rax, [r10 + r9 * 8 + 0800h]
+            movzx   r9d, byte [r11 + rsi + VRAM0_G]
+            or      rax, [r10 + r9 * 8 + 1000h]
+            movzx   r9d, byte [r11 + rsi + VRAM0_E]
+            or      rax, [r10 + r9 * 8 + 1800h]
+            mov     [rdi], rax
+            inc     esi
+            and     esi, 7fffh
+            add     rdi, 8
+            dec     ecx
+            jnz     .pixels
+
+.done:
+            pop     r15
+            pop     r14
+            pop     r13
+            pop     r12
+            pop     rbp
+            pop     rdi
+            pop     rsi
+            pop     rbx
+            ret

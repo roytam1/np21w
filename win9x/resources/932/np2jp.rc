@@ -1146,8 +1146,17 @@ BEGIN
         MENUITEM "画面左回転(&L)",              IDM_ROLLEFT
         MENUITEM "画面右回転(&R)",              IDM_ROLRIGHT
         MENUITEM SEPARATOR
-        MENUITEM "画面同期(&D)",                IDM_DISPSYNC
-        MENUITEM "擬似多色パレット再現(&P)",    IDM_RASTER
+        POPUP "フレーム更新タイミング(&T)"
+        BEGIN
+            MENUITEM "表示開始時(&S)", IDM_CAPTURE_START
+            MENUITEM "表示終了時(&E)", IDM_CAPTURE_END
+        END
+        POPUP "描画方式(&D)"
+        BEGIN
+            MENUITEM "フレーム単位(&F)", IDM_SCANMODE_BULK
+            MENUITEM "パレットのみ走査線単位(&P)", IDM_SCANMODE_PALETTES
+            MENUITEM "走査線単位(&S)", IDM_SCANMODE_SCANLINES
+        END
         MENUITEM SEPARATOR
         MENUITEM "CPUウェイト無し(&N)",         IDM_NOWAIT
         MENUITEM "CPUクロック安定化(&C)",       IDM_CPUSTABILIZER

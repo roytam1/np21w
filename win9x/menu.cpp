@@ -341,8 +341,16 @@ void xmenu_update(HMENU hMenu)
 	CheckMenuItem(hMenu, IDM_ROLNORMAL, MF_BYCOMMAND | MFCHECK(nRotateMode == 0));
 	CheckMenuItem(hMenu, IDM_ROLLEFT, MF_BYCOMMAND | MFCHECK(nRotateMode == SCRNMODE_ROTATELEFT));
 	CheckMenuItem(hMenu, IDM_ROLRIGHT, MF_BYCOMMAND | MFCHECK(nRotateMode == SCRNMODE_ROTATERIGHT));
-	CheckMenuItem(hMenu, IDM_DISPSYNC, MF_BYCOMMAND | MFCHECK(np2cfg.DISPSYNC));
-	CheckMenuItem(hMenu, IDM_RASTER, MF_BYCOMMAND | MFCHECK(np2cfg.RASTER));
+	CheckMenuItem(hMenu, IDM_CAPTURE_START, MF_BYCOMMAND | MFCHECK(np2cfg.DISPSYNC == 0));
+	CheckMenuItem(hMenu, IDM_CAPTURE_END, MF_BYCOMMAND | MFCHECK(np2cfg.DISPSYNC != 0));
+	CheckMenuItem(hMenu, IDM_SCANMODE_BULK, MF_BYCOMMAND | MFCHECK(np2cfg.SCANMODE == SCANMODE_BULK));
+	CheckMenuItem(hMenu, IDM_SCANMODE_PALETTES, MF_BYCOMMAND | MFCHECK(np2cfg.SCANMODE == SCANMODE_PALETTES));
+	CheckMenuItem(hMenu, IDM_SCANMODE_SCANLINES, MF_BYCOMMAND | MFCHECK(np2cfg.SCANMODE == SCANMODE_SCANLINES));
+	/* Real Scanlines captures at each raster line; the capture timing is retained but not used. */
+	EnableMenuItem(hMenu, IDM_CAPTURE_START, MF_BYCOMMAND |
+		((np2cfg.SCANMODE == SCANMODE_SCANLINES) ? MF_GRAYED : MF_ENABLED));
+	EnableMenuItem(hMenu, IDM_CAPTURE_END, MF_BYCOMMAND |
+		((np2cfg.SCANMODE == SCANMODE_SCANLINES) ? MF_GRAYED : MF_ENABLED));
 	CheckMenuItem(hMenu, IDM_NOWAIT, MF_BYCOMMAND | MFCHECK(np2oscfg.NOWAIT));
 	CheckMenuItem(hMenu, IDM_CPUSTABILIZER, MF_BYCOMMAND | MFCHECK(np2oscfg.cpustabf != 0));
 #if defined(SUPPORT_ASYNC_CPU)

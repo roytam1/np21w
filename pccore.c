@@ -120,7 +120,7 @@ const OEMCHAR np2version[] = OEMTEXT(NP2VER_CORE);
 
 
 	NP2CFG	np2cfg = {
-				0, 1, 0, 32, 0, 0, 0x40,
+				0, 1, 0, 32, 1, 0, 0, 0x40,
 				0, 0, 0, 0,
 				{0x3e, 0x73, 0x7b}, 0,
 				0, 0, {1, 1, 6, 1, 8, 1},
@@ -226,7 +226,7 @@ const OEMCHAR np2version[] = OEMTEXT(NP2VER_CORE);
 				TEXT(""),
 				0, 1,
 #if defined(SUPPORT_MOVSP_IRQ_DELAY)
-				0
+				0,
 #endif
 	};
 
@@ -1025,6 +1025,91 @@ void pccore_reset(void) {
 	keystat_initialize();
 }
 
+// Real Scanlines用
+static UINT scanline_y = 0;
+static UINT scanline_height = 0;
+static BOOL scanline_frame_active = FALSE;
+static BOOL scanline_last_enabled = FALSE;
+
+static BOOL scanline_supported(void) {
+	if (np2cfg.SCANMODE != SCANMODE_SCANLINES || !pcstat.drawframe ||
+		!((gdcs.grphdisp | gdcs.textdisp) & GDCSCRN_ENABLE) || !(gdc.mode1 & 0x80) ||
+		!gdc.rasterclock) {
+		return(FALSE);
+	}
+#if defined(SUPPORT_PC9821)
+	if (gdc.analog & 2) {
+		return(FALSE);
+	}
+#endif
+#if defined(SUPPORT_CRT15KHZ)
+	if (gdc.crt15khz & 2) {
+		return(FALSE);
+	}
+#endif
+#if defined(SUPPORT_WAB)
+	if (np2wab.relay & 3) {
+		return(FALSE);
+	}
+#endif
+	if ((dsync.scrnymax == 0) || (dsync.scrnymax > SURFACE_HEIGHT) ||
+		(dsync.scrnymax > (UINT)(gdc.dispclock / gdc.rasterclock))) {
+		return(FALSE);
+	}
+	return(TRUE);
+}
+
+void scanline_event(NEVENTITEM item) {
+	if (!scanline_frame_active || np2cfg.SCANMODE != SCANMODE_SCANLINES) {
+		return;
+	}
+	scrndraw_scanline_capture(scanline_y++);
+	if (scanline_y < scanline_height) {
+		nevent_set(NEVENT_SCANLINE, gdc.rasterclock, scanline_event, NEVENT_RELATIVE);
+	}
+	(void)item;
+}
+
+static void scanline_beginframe(void) {
+	if (np2cfg.SCANMODE != SCANMODE_SCANLINES) {
+		if (scanline_frame_active || scanline_last_enabled) {
+			nevent_reset(NEVENT_SCANLINE);
+			gdcs.textdisp |= GDCSCRN_ALLDRAW2;
+			gdcs.grphdisp |= GDCSCRN_ALLDRAW2;
+			pcstat.screenupdate |= 2;
+			scanline_last_enabled = FALSE;
+			scanline_frame_active = FALSE;
+		}
+		scrndraw_scanline_release();
+		return;
+	}
+	scanline_frame_active = FALSE;
+	nevent_reset(NEVENT_SCANLINE);
+	if ((gdcs.textdisp | gdcs.grphdisp) & GDCSCRN_EXT) {
+		if (dispsync_renewalvertical()) {
+			gdcs.textdisp |= GDCSCRN_ALLDRAW2;
+			gdcs.grphdisp |= GDCSCRN_ALLDRAW2;
+		}
+	}
+	if (!scanline_supported() || !scrndraw_scanline_begin()) {
+		if (scanline_last_enabled) {
+			gdcs.textdisp |= GDCSCRN_ALLDRAW2;
+			gdcs.grphdisp |= GDCSCRN_ALLDRAW2;
+			pcstat.screenupdate |= 2;
+			scanline_last_enabled = FALSE;
+		}
+		return;
+	}
+	scanline_height = dsync.scrnymax;
+	scanline_y = 1;
+	scanline_last_enabled = TRUE;
+	scanline_frame_active = TRUE;
+	scrndraw_scanline_capture(0); // screendisp直後を表示ライン0とする
+	if (scanline_y < scanline_height) {
+		nevent_set(NEVENT_SCANLINE, gdc.rasterclock, scanline_event, NEVENT_ABSOLUTE);
+	}
+}
+
 static void drawscreen(void) {
 
 	UINT8	timing;
@@ -1216,7 +1301,13 @@ void screenvsync(NEVENTITEM item) {
 	nevent_set(NEVENT_FLAMES, vfp, screenvsyncrise, NEVENT_RELATIVE);
 
 	// drawscreenで pccore.vsyncclockが変更される可能性があります
-	if (np2cfg.DISPSYNC) {
+	if (scanline_frame_active) {
+		/* 最終ラインまで確定済みのバッファを転送する。 */
+		scrndraw_scanline_end();
+		pcstat.screenupdate |= 1;
+		drawscreen();
+	}
+	else if (np2cfg.DISPSYNC) {
 		drawscreen();
 	}
 	(void)item;
@@ -1258,7 +1349,7 @@ void screendisp(NEVENTITEM item) {
 	gdc.vblank = 0;
 	pcstat.screendispflag = 0;
 #if !defined(SUPPORT_IA32_HAXM) && !defined(SUPPORT_IA32_WHPX)
-	if (!np2cfg.DISPSYNC) {
+	if (!np2cfg.DISPSYNC && !scanline_frame_active) {
 		drawscreen();
 	}
 #endif
@@ -1489,13 +1580,13 @@ void pccore_exec(BOOL draw) {
 	
 #if defined(SUPPORT_IA32_HAXM)
 	// HAXMの場合、先に描画
-	if (!np2cfg.DISPSYNC) {
+	if (!np2cfg.DISPSYNC && !scanline_frame_active) {
 		drawscreen();
 	}
 #endif
 #if defined(SUPPORT_IA32_WHPX)
 	// WHPXの場合、先に描画
-	if (!np2cfg.DISPSYNC) {
+	if (!np2cfg.DISPSYNC && !scanline_frame_active) {
 		drawscreen();
 	}
 #endif
@@ -1508,6 +1599,7 @@ void pccore_exec(BOOL draw) {
 	MEMWAIT_GRCG = np2cfg.wait[4];
 	
 	nevent_set(NEVENT_FLAMES, gdc.dispclock, screenvsync, NEVENT_RELATIVE);
+	scanline_beginframe();
 
 //	nevent_get1stevent();
 	

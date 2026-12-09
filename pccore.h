@@ -104,13 +104,23 @@ enum {
 /**
  * @brief config
  */
+/* Scanline processing: bulk, palette events, or real raster capture. */
+#define SCANMODE_BULK		0
+#define SCANMODE_PALETTES	1
+#define SCANMODE_SCANLINES	2
+
+/* Real ScanlinesのテキストVRAM取り込み単位。 */
+#define TEXTSCAN_CHARROW	0
+#define TEXTSCAN_SCANLINE	1
+
 struct tagNP2Config
 {
 	// エミュレート中によく参照される奴
 	UINT8	uPD72020;
 	UINT8	DISPSYNC;
-	UINT8	RASTER;
+	UINT8	SCANMODE;
 	UINT8	realpal;
+	UINT8	TEXTSCAN;	// Real Scanlinesのテキスト取り込み単位（INI専用）
 	UINT8	LCD_MODE;
 	UINT8	skipline;
 	UINT16	skiplight;
@@ -448,6 +458,7 @@ extern	ASYNCCPUSTAT	pccore_asynccpustat;
 #endif
 
 void getbiospath(OEMCHAR *path, const OEMCHAR *fname, int maxlen);
+void scanline_event(NEVENTITEM item);
 void screendisp(NEVENTITEM item);
 void screenvsync(NEVENTITEM item);
 void screenvsyncrise(NEVENTITEM item);

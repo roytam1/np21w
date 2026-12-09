@@ -43,7 +43,7 @@ enum tagNEventId
 	NEVENT_86PCM		= 25,
 	NEVENT_SASIIO		= 26,
 	NEVENT_SCSIIO		= 27,
-	// Œ³ NEVENT_CDWAIT = 28 –¢Žg—p
+	NEVENT_SCANLINE		= 28, // Real Scanlines (formerly unused CDWAIT)
 	NEVENT_CT1741		= 29, // np2s‚æ‚è
 	NEVENT_HRTIMER		= 30,
 	/* ---- */

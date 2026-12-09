@@ -21,8 +21,13 @@ static const char str_fullscrn[] = "FullScreen";
 static const char str_normal[] = "Normal";
 static const char str_leftrol[] = "Left Rotated";
 static const char str_rightrol[] = "Right Rotated";
-static const char str_dispsync[] = "Disp Vsync";
-static const char str_realpal[] = "Real Palettes";
+static const char str_capture[] = "Frame update timing";
+static const char str_capturestart[] = "At display start";
+static const char str_captureend[] = "At display end";
+static const char str_scanprocess[] = "Rendering mode";
+static const char str_bulk[] = "Per frame";
+static const char str_realpal[] = "Per scanline (palette only)";
+static const char str_realscan[] = "Per scanline";
 static const char str_nowait[] = "No Wait";
 static const char str_autoframe[] = "Auto frame";
 static const char str_60fps[] = "Full frame";
@@ -162,6 +167,15 @@ static const MSYSITEM s_hdd[] = {
 		{str_sasi2,			s_sasi2,	MID_STATIC,			MENU_DELETED}};
 #endif
 
+static const MSYSITEM s_capture[] = {
+		{str_capturestart, NULL, MID_CAPTURE_START, 0},
+		{str_captureend, NULL, MID_CAPTURE_END, 0}};
+
+static const MSYSITEM s_scanmode[] = {
+		{str_bulk, NULL, MID_SCAN_BULK, 0},
+		{str_realpal, NULL, MID_SCAN_PALETTES, 0},
+		{str_realscan, NULL, MID_SCAN_SCANLINES, 0}};
+
 static const MSYSITEM s_screen[] = {
 		{str_window,		NULL,		MID_WINDOW,			MENU_GRAY},
 		{str_fullscrn,		NULL,		MID_FULLSCREEN,		MENU_GRAY},
@@ -170,8 +184,8 @@ static const MSYSITEM s_screen[] = {
 		{str_leftrol,		NULL,		MID_ROLLEFT,		MENU_GRAY},
 		{str_rightrol,		NULL,		MID_ROLRIGHT,		MENU_GRAY},
 		{NULL,				NULL,		MID_STATIC,			MENU_SEPARATOR},
-		{str_dispsync,		NULL,		MID_DISPSYNC,		0},
-		{str_realpal,		NULL,		MID_RASTER,			0},
+		{str_capture,		s_capture,	MID_STATIC,		0},
+		{str_scanprocess,	s_scanmode,	MID_STATIC,		0},
 		{str_nowait,		NULL,		MID_NOWAIT,			0},
 		{str_autoframe,		NULL,		MID_AUTOFPS,		0},
 		{str_60fps,			NULL,		MID_60FPS,			0},

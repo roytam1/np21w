@@ -11,6 +11,7 @@ static const PROCTBL evtproc[] = {
 			{PROCID('e','s','c','1'), screenvsync},
 			{PROCID('e','s','c','2'), screenvsyncrise},
 			{PROCID('e','s','c','3'), screenvsyncfall},
+			{PROCID('e','s','c','4'), scanline_event},
 			{PROCID('e','p','i','t'), systimer},
 			{PROCID('e','b','e','p'), beeponeshot},
 			{PROCID('e','r','s','1'), rs232ctimer},
@@ -51,6 +52,7 @@ static const PROCTBL evtproc[] = {
 
 static const ENUMTBL evtnum[] = {
 			{PROCID('m','a','i','n'), NEVENT_FLAMES},
+			{PROCID('s','c','a','n'), NEVENT_SCANLINE},
 			{PROCID('p','i','t',' '), NEVENT_ITIMER},
 			{PROCID('b','e','e','p'), NEVENT_BEEP},
 			{PROCID('r','2','3','2'), NEVENT_RS232C},

@@ -339,7 +339,8 @@ static const INITBL iniitem[] = {
 
 	{"VRAMwait", INITYPE_BYTEARG,	np2cfg.wait,			6},
 	{"DispSync", INITYPE_BOOL,		&np2cfg.DISPSYNC,		0},
-	{"Real_Pal", INITYPE_BOOL,		&np2cfg.RASTER,			0},
+	{"ScanMode", INITYPE_UINT8,		&np2cfg.SCANMODE,		0},
+	{"TextScan", INITYPE_BOOL,		&np2cfg.TEXTSCAN,		0},
 	{"RPal_tim", INITYPE_UINT8,		&np2cfg.realpal,		0},
 	{"uPD72020", INITYPE_BOOL,		&np2cfg.uPD72020,		0},
 	{"GRCG_EGC", INITYPE_UINT8,		&np2cfg.grcg,			0},

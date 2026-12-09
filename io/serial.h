@@ -68,6 +68,11 @@ void rs232c_reset(const NP2CFG *pConfig);
 void rs232c_bind(void);
 void rs232c_open(void);
 void rs232c_callback(void);
+void rs232c_applyconfig(void);
+BOOL rs232c_host_tx_pending(void);
+void rs232c_host_transmit(void);
+void rs232c_irq_enable_changed(void);
+void rs232c_afterload(void);
 
 UINT8 rs232c_stat(void);
 UINT8 rs232c_geterror(void);

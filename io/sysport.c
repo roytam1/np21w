@@ -9,29 +9,9 @@
 
 static void IOOUTCALL sysp_o35(UINT port, REG8 dat) {
 
-	//int intreq = 0;
-	if ((sysport.c ^ dat) & 0x04) {					// ver0.29
-		rs232c.send = 1;
-	}
-	//if((sysport.c & 1) && !(dat & 1)){
-	//	if(rs232c.result & 2){
-	//		intreq = 1;
-	//	}
-	//}
-	//if((sysport.c & 2) && !(dat & 2)){
-	//	if(rs232c.result & 4){
-	//		intreq = 1;
-	//	}
-	//}
-	//if((sysport.c & 4) && !(dat & 4)){
-	//	if(rs232c.result & 1){
-	//		intreq = 1;
-	//	}
-	//}
-	//if(intreq){
-	//	pic_setirq(4);
-	//}
+	REG8 changed = sysport.c ^ dat;
 	sysport.c = dat;
+	if (changed & 7) rs232c_irq_enable_changed();
 	beep_oneventset();
 	(void)port;
 }
@@ -39,6 +19,7 @@ static void IOOUTCALL sysp_o35(UINT port, REG8 dat) {
 static void IOOUTCALL sysp_o37(UINT port, REG8 dat) {
 
 	REG8	bit;
+	REG8 old = sysport.c;
 
 	if (!(dat & 0xf0)) {
 		bit = 1 << (dat >> 1);
@@ -48,11 +29,8 @@ static void IOOUTCALL sysp_o37(UINT port, REG8 dat) {
 		else {
 			sysport.c &= ~bit;
 		}
-		if (bit == 0x04) {									// ver0.29
-			rs232c.send = 1;
-			if(rs232c.result & 2){
-				pic_setirq(4);
-			}
+		if (bit & 7) {
+			if ((old ^ sysport.c) & 7) rs232c_irq_enable_changed();
 		}
 		else if (bit == 0x08) {
 			beep_oneventset();

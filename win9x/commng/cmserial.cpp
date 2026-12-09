@@ -36,24 +36,35 @@ CComSerial::CComSerial()
 	, m_blocktransfer(false)
 	, m_blockbuffer_pos(0)
 	, m_blockbuffer_size(0)
+	, m_reliable(false)
+	, m_reliablewrite_pos(0)
+	, m_reliablewrite_size(0)
 	, m_fixedspeed(0)
 	, m_lastdata(0)
 	, m_lastdatafail(0)
 	, m_lastdatatime(0)
 	, m_errorstat(0)
+	, m_pendingSpeed(0)
+	, m_pendingMode(0)
+	, m_speedPending(false)
+	, m_modePending(false)
+	, m_command(0)
+	, m_commandValid(false)
+	, m_breakOutput(false)
+	, m_breakTick(0)
 {
 	HANDLE hEvent;
 
 	// Write OVERLAPPED作成
 	for(int i=0;i<SERIAL_OVERLAP_COUNT;i++){
-		hEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
+		hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
 		memset(&m_writeovl[i], 0, sizeof(OVERLAPPED));
 		m_writeovl[i].hEvent = hEvent;
 		m_writeovl_pending[i] = false;
 	}
 
 	// Read OVERLAPPED作成
-    hEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
+    hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
     memset(&m_readovl, 0, sizeof(OVERLAPPED));
     m_readovl.hEvent = hEvent;
 }
@@ -66,6 +77,7 @@ CComSerial::~CComSerial()
 
 	if (m_hSerial != INVALID_HANDLE_VALUE)
 	{
+		if (m_reliable) ::PurgeComm(m_hSerial, PURGE_TXABORT | PURGE_RXABORT);
 		// Write OVERLAPPED完了待機
 		for(int i=0;i<SERIAL_OVERLAP_COUNT;i++){
 			if(m_writeovl_pending[i]){
@@ -161,6 +173,12 @@ bool CComSerial::Initialize(UINT nPort, UINT8 cParam, UINT32 nSpeed, UINT8 fixed
 			dcb.StopBits = ONESTOPBIT;
 			break;
 	}
+	// バイナリ通信に必要な設定を明示する。
+	dcb.fBinary = TRUE;
+	dcb.fNull = FALSE;
+	dcb.fErrorChar = FALSE;
+	dcb.fAbortOnError = FALSE;
+	dcb.fParity = (dcb.Parity != NOPARITY);
 	dcb.fOutX = FALSE;
 	dcb.fInX = FALSE;
 	dcb.fOutxCtsFlow = FALSE;
@@ -189,14 +207,16 @@ void CComSerial::CheckCommError(DWORD errorcode)
 	if(errorcode & CE_RXPARITY){
 		m_errorstat |= 0x1;
 	}
-	if(errorcode & CE_RXOVER){
+	if(errorcode & (CE_RXOVER | CE_OVERRUN)){
 		m_errorstat |= 0x2;
 	}
 	if(errorcode & CE_FRAME){
 		m_errorstat |= 0x4;
 	}
 	if(errorcode & CE_BREAK){
-		m_errorstat |= 0x8;
+		// WindowsではBREAKとフレーミングエラーが別々に通知される
+		m_errorstat |= 0x0c;
+		m_breakTick = GetTickCount();
 	}
 }
 
@@ -207,34 +227,90 @@ void CComSerial::CheckCommError(DWORD errorcode)
  */
 UINT CComSerial::Read(UINT8* pData)
 {
-	DWORD err;
-	COMSTAT ct;
-	::ClearCommError(m_hSerial, &err, &ct);
+	DWORD err = 0;
+	COMSTAT ct = {0};
+	if (m_hSerial == INVALID_HANDLE_VALUE) return 0;
+	if (!::ClearCommError(m_hSerial, &err, &ct)) return 0;
 	CheckCommError(err);
-	if(m_readovl_pending){
-		// 非同期I/O待ちの場合
-		DWORD cbNumberOfBytesTransferred = 0;
-		if(GetOverlappedResult(m_hSerial, &m_readovl, &cbNumberOfBytesTransferred, FALSE)){
-			*pData = m_readovl_buf;
+	if (m_readovl_pending) {
+		DWORD count = 0;
+		if (GetOverlappedResult(m_hSerial, &m_readovl, &count, FALSE)) {
 			m_readovl_pending = false;
-			return 1;
-		}
-	}else{
-		if (ct.cbInQue)
-		{
-			DWORD dwReadSize;
-			if (::ReadFile(m_hSerial, &m_readovl_buf, 1, &dwReadSize, &m_readovl))
-			{
+			if (count == 1) {
 				*pData = m_readovl_buf;
 				return 1;
-			}else{
-				// 非同期I/O待ち開始 バッファにデータが来るまでReadFileしないので基本的にここには来ない
-				DWORD lastError = GetLastError();
-				if(lastError==ERROR_IO_PENDING){
-					m_readovl_pending = true;
-				}
 			}
 		}
+		else if (GetLastError() != ERROR_IO_INCOMPLETE) {
+			m_readovl_pending = false;
+		}
+		return 0;
+	}
+	if (ct.cbInQue) {
+		DWORD count = 0;
+		ResetEvent(m_readovl.hEvent);
+		if (::ReadFile(m_hSerial, &m_readovl_buf, 1, &count, &m_readovl)) {
+			if (count == 1) {
+				*pData = m_readovl_buf;
+				return 1;
+			}
+		}
+		else if (GetLastError() == ERROR_IO_PENDING) {
+			m_readovl_pending = true;
+		}
+	}
+	return 0;
+}
+
+// ホスト側の送信キューから、送信可能になったデータだけを受け取る。
+// 非同期I/O完了までは専用バッファを保持し、次のブロックは受け取らない。
+UINT CComSerial::ReliableWriteBlock(const UINT8 *data, UINT size)
+{
+	if (m_lastdatafail || !data || !size) return 0;
+	if (size > SERIAL_RELIABLE_WRITE_MAX) size = SERIAL_RELIABLE_WRITE_MAX;
+	memcpy(m_reliablewrite_buf, data, size);
+	m_reliablewrite_pos = 0;
+	m_reliablewrite_size = size;
+	m_lastdatafail = 1;
+	ReliableWriteRetry();
+	return size;
+}
+
+UINT CComSerial::ReliableWriteRetry()
+{
+	DWORD count = 0;
+	UINT remain;
+	if (!m_lastdatafail) return 1;
+	if (m_hSerial == INVALID_HANDLE_VALUE) return 0;
+	if (m_writeovl_pending[0]) {
+		if (!GetOverlappedResult(m_hSerial, &m_writeovl[0], &count, FALSE)) {
+			if (GetLastError() == ERROR_IO_INCOMPLETE) return 0;
+			m_writeovl_pending[0] = false;
+			return 0; // 完了を確認できなかった範囲は次回再試行
+		}
+		m_writeovl_pending[0] = false;
+		remain = m_reliablewrite_size - m_reliablewrite_pos;
+		if (count > remain) return 0;
+		m_reliablewrite_pos += count;
+	}
+	remain = m_reliablewrite_size - m_reliablewrite_pos;
+	if (remain) {
+		// 部分転送の場合は未転送部分だけを書き込む。
+		count = 0;
+		ResetEvent(m_writeovl[0].hEvent);
+		if (::WriteFile(m_hSerial, m_reliablewrite_buf + m_reliablewrite_pos,
+						remain, &count, &m_writeovl[0])) {
+			if (count > remain) return 0;
+			m_reliablewrite_pos += count;
+		}
+		else if (GetLastError() == ERROR_IO_PENDING) {
+			m_writeovl_pending[0] = true;
+		}
+	}
+	if (m_reliablewrite_pos == m_reliablewrite_size) {
+		m_reliablewrite_pos = m_reliablewrite_size = 0;
+		m_lastdatafail = 0;
+		return 1;
 	}
 	return 0;
 }
@@ -246,6 +322,10 @@ UINT CComSerial::Read(UINT8* pData)
  */
 UINT CComSerial::Write(UINT8 cData)
 {
+	if (m_reliable) {
+		if (!ReliableWriteBlock(&cData, 1)) return 0;
+		return LastWriteSuccess();
+	}
 	DWORD dwWrittenSize;
 	if (m_hSerial == INVALID_HANDLE_VALUE) {
 		m_lastdatafail = 1;
@@ -344,6 +424,7 @@ UINT CComSerial::Write(UINT8 cData)
  */
 UINT CComSerial::WriteRetry()
 {
+	if (m_reliable) return ReliableWriteRetry();
 	DWORD dwWrittenSize;
 	int emptycount = 0;
 	int idx = -1;
@@ -438,6 +519,7 @@ UINT CComSerial::WriteRetry()
  */
 void CComSerial::BeginBlockTransfer()
 {
+	if (m_reliable) return;
 	if(!m_blocktransfer){
 		DCB dcb;
 		::GetCommState(m_hSerial, &dcb);
@@ -472,6 +554,7 @@ void CComSerial::BeginBlockTransfer()
  */
 void CComSerial::EndBlockTransfer()
 {
+	if (m_reliable) return;
 	if(m_blocktransfer){
 		DWORD dwWrittenSize;
 		if(m_blockbuffer_pos > 0){
@@ -527,6 +610,7 @@ void CComSerial::EndBlockTransfer()
  */
 UINT CComSerial::LastWriteSuccess()
 {
+	if (m_reliable) return !m_lastdatafail;
 	if(m_lastdatafail && GetTickCount() - m_lastdatatime > 3000){
 		return 1; // 3秒間バッファデータが減りそうにないならあきらめる
 	}
@@ -571,9 +655,9 @@ UINT8 CComSerial::GetStat()
 		}
 		return ret;
 	}else{
-		DWORD err;
-		COMSTAT ct;
-		::ClearCommError(m_hSerial, &err, &ct);
+		DWORD err = 0;
+		COMSTAT ct = {0};
+		if (!::ClearCommError(m_hSerial, &err, &ct)) return 0xf1;
 		CheckCommError(err);
 		if (ct.fDsrHold)
 		{
@@ -600,6 +684,70 @@ UINT8 CComSerial::IsImm()
 }
 
 /**
+ * コマンドワード変更反映
+ */
+void CComSerial::ApplyCommand(UINT8 cmd)
+{
+	::EscapeCommFunction(m_hSerial, (cmd & 0x20) ? SETRTS : CLRRTS);
+	::EscapeCommFunction(m_hSerial, (cmd & 0x02) ? SETDTR : CLRDTR);
+
+	bool sendBreak = (cmd & 0x48) == 0x08;
+	if (sendBreak != m_breakOutput) {
+		BOOL result = sendBreak ? ::SetCommBreak(m_hSerial) : ::ClearCommBreak(m_hSerial);
+		if (result) m_breakOutput = sendBreak;
+	}
+}
+
+/**
+ * 通信設定反映
+ */
+void CComSerial::ApplyConfig()
+{
+	if (!m_speedPending && !m_modePending) return;
+
+	DCB dcb = {0};
+	dcb.DCBlength = sizeof(dcb);
+	if (!::GetCommState(m_hSerial, &dcb)) {
+		m_speedPending = m_modePending = false;
+		return;
+	}
+
+	bool speedChanged = m_speedPending && dcb.BaudRate != m_pendingSpeed;
+	bool modeChanged = false;
+	if (speedChanged) dcb.BaudRate = m_pendingSpeed;
+	if (m_modePending) {
+		static const BYTE stopbits_value[] = {ONESTOPBIT, ONESTOPBIT, ONE5STOPBITS, TWOSTOPBITS};
+		static const BYTE parity_value[] = {NOPARITY, ODDPARITY, NOPARITY, EVENPARITY};
+		BYTE stopbits = stopbits_value[(m_pendingMode >> 6) & 3];
+		BYTE parity = parity_value[(m_pendingMode >> 4) & 3];
+		BYTE bytesize = (BYTE)(5 + ((m_pendingMode >> 2) & 3));
+		modeChanged = dcb.StopBits != stopbits || dcb.Parity != parity ||
+			dcb.ByteSize != bytesize || dcb.fParity != (parity != NOPARITY);
+		dcb.StopBits = stopbits;
+		dcb.Parity = parity;
+		dcb.ByteSize = bytesize;
+		dcb.fParity = (parity != NOPARITY);
+	}
+	m_speedPending = m_modePending = false;
+	if (!speedChanged && !modeChanged) return;
+
+	if (modeChanged && !m_reliable) {
+		::PurgeComm(m_hSerial, PURGE_TXABORT | PURGE_RXABORT | PURGE_TXCLEAR | PURGE_RXCLEAR);
+		for (int i = 0; i < SERIAL_OVERLAP_COUNT; i++) {
+			m_writeovl_pending[i] = false;
+			ResetEvent(m_writeovl[i].hEvent);
+		}
+		m_readovl_pending = false;
+		ResetEvent(m_readovl.hEvent);
+	}
+	if (!::SetCommState(m_hSerial, &dcb)) {
+		return;
+	}
+	// DCBの設定後もゲストが指定したRTS/DTRを維持
+	if (m_commandValid) ApplyCommand(m_command);
+}
+
+/**
  * メッセージ
  * @param[in] nMessage メッセージ
  * @param[in] nParam パラメタ
@@ -613,73 +761,55 @@ INTPTR CComSerial::Message(UINT nMessage, INTPTR nParam)
 	}
 	switch (nMessage)
 	{
-		case COMMSG_CHANGESPEED: // 通信速度変更
-			if(!m_fixedspeed){
-				int newspeed = *(reinterpret_cast<int*>(nParam));
-				for (UINT i = 0; i < NELEMENTS(cmserial_speed); i++)
-				{
-					if (cmserial_speed[i] >= newspeed)
-					{
-						DCB dcb;
-						::GetCommState(m_hSerial, &dcb);
-						if(cmserial_speed[i] != dcb.BaudRate){
-							dcb.BaudRate = cmserial_speed[i];
-							::SetCommState(m_hSerial, &dcb);
-						}
+		case COMMSG_GETCTS:
+			{
+				DWORD modemStat;
+				if (::GetCommModemStatus(m_hSerial, &modemStat)) {
+					return (modemStat & MS_CTS_ON) ? 1 : -1;
+				}
+				return 0;
+			}
+
+		case COMMSG_RS232C_RELIABLE:
+			m_reliable = (nParam != 0);
+			return 1;
+
+		case COMMSG_WRITEBLOCK:
+			if (m_reliable) {
+				const COMWRITEBLOCK *block = reinterpret_cast<const COMWRITEBLOCK*>(nParam);
+				if (m_lastdatafail) return -1;
+				if (block) return ReliableWriteBlock(block->data, block->size);
+			}
+			return 0;
+
+		case COMMSG_CHANGESPEED: // 通信速度変更予約
+			if (!m_fixedspeed) {
+				int newspeed = *reinterpret_cast<int*>(nParam);
+				for (UINT i = 0; i < NELEMENTS(cmserial_speed); i++) {
+					if (cmserial_speed[i] >= newspeed) {
+						m_pendingSpeed = cmserial_speed[i];
+						m_speedPending = true;
 						break;
 					}
 				}
 			}
 			break;
-			
-		case COMMSG_CHANGEMODE: // 通信モード変更
-			if(!m_fixedspeed){
-				bool changed = false;
-				UINT8 newmode = *(reinterpret_cast<UINT8*>(nParam)); // I/O 32h モードセットのデータ
-				BYTE stopbits_value[] = {ONESTOPBIT, ONESTOPBIT, ONE5STOPBITS, TWOSTOPBITS};
-				BYTE parity_value[] = {NOPARITY, ODDPARITY, NOPARITY, EVENPARITY};
-				BYTE bytesize_value[] = {5, 6, 7, 8};
-				DCB dcb;
-				::GetCommState(m_hSerial, &dcb);
-				if(dcb.StopBits != stopbits_value[(newmode >> 6) & 0x3]){
-					dcb.StopBits = stopbits_value[(newmode >> 6) & 0x3];
-					changed = true;
-				}
-				if(dcb.Parity != parity_value[(newmode >> 4) & 0x3]){
-					dcb.Parity = parity_value[(newmode >> 4) & 0x3];
-					changed = true;
-				}
-				if(dcb.ByteSize != bytesize_value[(newmode >> 2) & 0x3]){
-					dcb.ByteSize = bytesize_value[(newmode >> 2) & 0x3];
-					changed = true;
-				}
-				if(changed){
-					::PurgeComm(m_hSerial, PURGE_TXABORT | PURGE_RXABORT | PURGE_TXCLEAR | PURGE_RXCLEAR);
-					for(int i=0;i<SERIAL_OVERLAP_COUNT;i++){
-						m_writeovl_pending[i] = false;
-						ResetEvent(m_writeovl[i].hEvent);
-					}
-					m_readovl_pending = false;
-					ResetEvent(m_readovl.hEvent);
-					::SetCommState(m_hSerial, &dcb);
-				}
+
+		case COMMSG_CHANGEMODE: // 通信モード変更予約
+			if (!m_fixedspeed) {
+				m_pendingMode = *reinterpret_cast<UINT8*>(nParam);
+				m_modePending = true;
 			}
 			break;
 
-		case COMMSG_SETCOMMAND: // RTSとDTRフラグのセット
-			{
-				UINT8 cmd = *(reinterpret_cast<UINT8*>(nParam)); // I/O 32h コマンドセットのデータ
-				if(cmd & 0x20){ // RTS
-					::EscapeCommFunction(m_hSerial, SETRTS);
-				}else{
-					::EscapeCommFunction(m_hSerial, CLRRTS);
-				}
-				if(cmd & 0x02){ // DTR
-					::EscapeCommFunction(m_hSerial, SETDTR);
-				}else{
-					::EscapeCommFunction(m_hSerial, CLRDTR);
-				}
-			}
+		case COMMSG_APPLYCONFIG: // 通信モード変更確定
+			ApplyConfig();
+			return 1;
+
+		case COMMSG_SETCOMMAND: // コマンドワード変更
+			m_command = *reinterpret_cast<UINT8*>(nParam); // I/O 32h コマンドセットのデータ
+			m_commandValid = true;
+			ApplyCommand(m_command);
 			break;
 
 		case COMMSG_PURGE: // バッファデータ破棄
@@ -721,6 +851,10 @@ INTPTR CComSerial::Message(UINT nMessage, INTPTR nParam)
 				// エラー状態 (bit0: パリティ, bit1: オーバーラン, bit2: フレーミング, bit3: ブレーク信号)
 				UINT8 *errflag = (reinterpret_cast<UINT8*>(nParam)); // I/O 32h コマンドセットのデータ
 				if(errflag){
+					// ERが来なくてもBRKDETが永久に立ち続けないようにする　とりあえず100msecで消すことにする（根拠なし、実際はもっと短いと思われるがWin自体の遅延があるのでマージンを付けている）
+					if ((m_errorstat & 8) && (DWORD)(GetTickCount() - m_breakTick) >= 100) {
+						m_errorstat &= ~8;
+					}
 					*errflag = m_errorstat;
 				}
 			}

@@ -393,6 +393,7 @@ struct tagNP2Config
 	UINT8	movspirqdelay; // MOV SP–½—ß’¼Œã‚ÌŠ„‚è‚İ‚ğ—}§‚·‚é
 #endif
 	UINT8	cpu_neko_vendor; // Neko Processor II vendor ID
+	UINT8	keepF8E8; // 1‚Ì‚Æ‚«AŒ³‚ÌF8E8:0000-003F‚Ì“à—e‚ğ‚Å‚«‚é‚¾‚¯ˆÛ‚·‚é
 };
 typedef struct tagNP2Config  NP2CFG;		/*!< The define of config */
 

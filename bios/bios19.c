@@ -5,6 +5,14 @@
 #include	"bios.h"
 #include	"biosmem.h"
 #include	"rsbios.h"
+#if defined(SUPPORT_IA32_HAXM)
+#include	"i386hax/haxfunc.h"
+#include	"i386hax/haxcore.h"
+#endif
+#if defined(SUPPORT_IA32_WHPX)
+#include	"i386whpx/whpxfunc.h"
+#include	"i386whpx/whpxcore.h"
+#endif
 
 
 static const UINT rs_speed[] = {
@@ -17,6 +25,76 @@ static const UINT rs_speed[] = {
 						0x0068, 0x0034, 0x001a, 0x000d};
 
 
+static struct {
+	BOOL active;
+	UINT8 function;
+	UINT16 cs, ss, workseg, workoff;
+	UINT32 ip, sp, start, limit;
+#if defined(_WINDOWS)
+	int tickmode;
+#endif
+} rsbioswait;
+
+void rsbios_waitreset(void) {
+	rsbioswait.active = FALSE;
+}
+
+static BOOL rsbios_waitmatch(UINT16 dseg, UINT16 doff) {
+	return rsbioswait.active && rsbioswait.function == CPU_AH &&
+		rsbioswait.cs == CPU_CS && rsbioswait.ip == CPU_EIP &&
+		rsbioswait.ss == CPU_SS && rsbioswait.sp == CPU_ESP &&
+		rsbioswait.workseg == dseg && rsbioswait.workoff == doff;
+}
+
+static void rsbios_waitcancel(UINT16 dseg, UINT16 doff) {
+	if (rsbios_waitmatch(dseg, doff)) {
+		rsbios_waitreset();
+	}
+}
+
+static BOOL rsbios_wait(UINT16 dseg, UINT16 doff, UINT8 timeout) {
+	UINT32 now;
+#if defined(_WINDOWS)
+	int tickmode = GetTickCounterMode();
+#endif
+
+	// 割り込みからの再入で元の待機状態を上書きしない。
+	if (rsbioswait.active && !rsbios_waitmatch(dseg, doff)) {
+		return FALSE;
+	}
+	now = (UINT32)GETTICK();
+	if (!rsbioswait.active
+#if defined(_WINDOWS)
+		|| rsbioswait.tickmode != tickmode
+#endif
+		) {
+		rsbioswait.active = TRUE;
+		rsbioswait.function = CPU_AH;
+		rsbioswait.cs = CPU_CS;
+		rsbioswait.ip = CPU_EIP;
+		rsbioswait.ss = CPU_SS;
+		rsbioswait.sp = CPU_ESP;
+		rsbioswait.workseg = dseg;
+		rsbioswait.workoff = doff;
+		rsbioswait.start = now;
+		rsbioswait.limit = (UINT32)timeout * 500;
+#if defined(_WINDOWS)
+		rsbioswait.tickmode = tickmode;
+#endif
+	}
+	if ((UINT32)(now - rsbioswait.start) >= rsbioswait.limit) {
+		rsbios_waitreset();
+		return FALSE;
+	}
+	if (pit_rs232c_clockrunning() && !nevent_iswork(NEVENT_RS232C)) {
+		pit_rs232c_rearm();
+	}
+	CPU_STI;
+	CPU_IP--;
+	CPU_REMCLOCK = -1;
+	return TRUE;
+}
+
 void bios0x19(void) {
 
 	UINT8	speed;
@@ -28,6 +106,7 @@ void bios0x19(void) {
 	UINT8	flag;
 
 	if (CPU_AH < 2) {
+		rsbios_waitreset();
 		// 通信速度…
 		mode = CPU_CH | 0x02;
 		speed = CPU_AL;
@@ -38,9 +117,8 @@ void bios0x19(void) {
 			speed += 12;
 		}
 
-#if 1	// NP2では未サポートの為　強行(汗
-		mode &= ~1;
-#else
+		// 64倍クロックモードではPITの分周値を1/4にする。
+		// 4MHz系の4800bps以上では16倍クロックモードを使用する。
 		if (mode & 1) {
 			if (speed < (12 + 6)) {
 				speed += 2;
@@ -49,17 +127,18 @@ void bios0x19(void) {
 				mode &= ~1;
 			}
 		}
-		// シリアルリセット
+		// 8251をリセットし、モードワードとコマンドワードを設定する。
 		iocore_out8(0x32, 0x00);		// dummy instruction
 		iocore_out8(0x32, 0x00);		// dummy instruction
 		iocore_out8(0x32, 0x00);		// dummy instruction
 		iocore_out8(0x32, 0x40);		// reset
 		iocore_out8(0x32, mode);		// mode
 		iocore_out8(0x32, CPU_CL);	// cmd
-#endif
+		// PITカウンタ2の通信クロック設定
 		iocore_out8(0x77, 0xb6);
 		iocore_out8(0x75, (UINT8)rs_speed[speed]);
 		iocore_out8(0x75, (UINT8)(rs_speed[speed] >> 8));
+		rs232c_applyconfig();
 
 		ZeroMemory(&rsb, sizeof(rsb));
 		rsb.FLAG = (CPU_AH << 4);
@@ -73,13 +152,16 @@ void bios0x19(void) {
 			}
 		}
 
+		rs232c_irq_enable_changed();
+
 		rsb.STIME = CPU_BH;
 		if (!rsb.STIME) {
-			rsb.STIME = 0x04;
+			rsb.STIME = 0x02;
 		}
 		rsb.RTIME = CPU_BL;
 		if (!rsb.RTIME) {
-			rsb.RTIME = 0x40;
+			// 文献では1Ehだが実機では3Ch。
+			rsb.RTIME = 0x3c;
 		}
 		doff = CPU_DI + sizeof(RSBIOS);
 		STOREINTELWORD(rsb.HEADP, doff);
@@ -103,11 +185,13 @@ void bios0x19(void) {
 		doff = GETBIOSMEM16(MEMW_RS_CH0_OFST);
 		dseg = GETBIOSMEM16(MEMW_RS_CH0_SEG);
 		if ((!doff) && (!dseg)) {
+			rsbios_waitreset();
 			CPU_AH = 1;
 			return;
 		}
 		flag = MEMR_READ8(dseg, doff + R_FLAG);
 		if (!(flag & RFLAG_INIT)) {
+			rsbios_waitreset();
 			CPU_AH = 1;
 			return;
 		}
@@ -117,6 +201,15 @@ void bios0x19(void) {
 				break;
 
 			case 0x03:
+				// TxRDY待ち
+				if (!(iocore_inp8(0x32) & 1)) {
+					if (rsbios_wait(dseg, doff, MEMR_READ8(dseg, doff + R_STIME))) {
+						return;
+					}
+					CPU_AH = 3;
+					return;
+				}
+				rsbios_waitcancel(dseg, doff);
 				iocore_out8(0x30, CPU_AL);
 				break;
 
@@ -124,6 +217,11 @@ void bios0x19(void) {
 				cnt = MEMR_READ16(dseg, doff + R_CNT);
 				if (cnt) {
 					UINT16	pos;
+					BOOL	xon;
+
+					rsbios_waitcancel(dseg, doff);
+					xon = ((flag & RFLAG_XOFF) &&
+						(cnt - 1 <= MEMR_READ16(dseg, doff + R_XOFF)));
 
 					// データ引き取り
 					pos = MEMR_READ16(dseg, doff + R_GETP);
@@ -141,24 +239,34 @@ void bios0x19(void) {
 					MEMR_WRITE16(dseg, doff + R_CNT, cnt);
 
 					// XONを送信？
-					if ((flag & RFLAG_XOFF) && 
-						(cnt < MEMR_READ16(dseg, doff + R_XOFF))) {
+					if (xon && (rs232c.cmd & RCMD_TXEN) && (iocore_inp8(0x32) & 1)) {
 						iocore_out8(0x30, RSCODE_XON);
 						flag &= ~RFLAG_XOFF;
 					}
-					flag &= ~RFLAG_BOVF;
-					CPU_AH = 0;
+					CPU_AH = (flag & RFLAG_BOVF) ? 2 : 0;
+					flag &= ~(RFLAG_BFULL | RFLAG_BOVF);
 					MEMR_WRITE8(dseg, doff + R_FLAG, flag);
-					return;
 				}
 				else {
-					CPU_AH = 3;
+					if (flag & RFLAG_BOVF) {
+						rsbios_waitcancel(dseg, doff);
+						MEMR_WRITE8(dseg, doff + R_FLAG, (UINT8)(flag & ~RFLAG_BOVF));
+						CPU_AH = 2;
+					}
+					else {
+						if (rsbios_wait(dseg, doff, MEMR_READ8(dseg, doff + R_RTIME))) {
+							return;
+						}
+						CPU_AH = 3;
+					}
 				}
-				break;
+				return;
 
 			case 0x05:
+				// 文献ではCL入力とされているが実機ではAL入力。
 				iocore_out8(0x32, CPU_AL);
 				if (CPU_AL & RCMD_IR) {
+					rsbios_waitreset();
 					flag &= ~RFLAG_INIT;
 					MEMR_WRITE8(dseg, doff + R_FLAG, flag);
 					sysport.c &= ~1;
@@ -172,6 +280,7 @@ void bios0x19(void) {
 					sysport.c |= 1;
 					pic.pi[0].imr &= ~PIC_RS232C;
 				}
+				rs232c_irq_enable_changed();
 				MEMR_WRITE8(dseg, doff + R_CMD, CPU_AL);
 				break;
 

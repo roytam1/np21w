@@ -117,6 +117,7 @@ void bios0x18_42(REG8 mode);
 void bios0x18_42_continue(UINT32 data);
 
 void bios0x19(void);
+void rsbios_waitreset(void);
 
 void bios0x1a_cmt(void);
 void bios0x1a_prt(void);

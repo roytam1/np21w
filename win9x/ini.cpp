@@ -685,7 +685,7 @@ static const PFTBL s_IniItems[] =
 	PFVAL("BIOSIOEM", PFTYPE_BOOL,		&np2cfg.biosioemu), // np21w ver0.86 rev46 BIOS I/O emulation
 	
 	PFSTR("cpu_vend", PFRO_STR,			np2cfg.cpu_vendor_o),
-	PFVAL("cpu_nkvd", PFTYPE_UINT8,	&np2cfg.cpu_neko_vendor),
+	PFVAL("cpu_nkvd", PFTYPE_UINT8,		&np2cfg.cpu_neko_vendor),
 	PFVAL("cpu_fami", PFTYPE_UINT32,	&np2cfg.cpu_family),
 	PFVAL("cpu_mode", PFTYPE_UINT32,	&np2cfg.cpu_model),
 	PFVAL("cpu_step", PFTYPE_UINT32,	&np2cfg.cpu_stepping),
@@ -736,6 +736,7 @@ static const PFTBL s_IniItems[] =
 	PFSTR("fontface", PFRO_STR,			np2cfg.fontface),
 	PFVAL("SLOWMOUS", PFTYPE_BOOL,		&np2cfg.slowmous),
 	PFVAL("GDCWOVRG", PFTYPE_BOOL,		&np2cfg.gdcwovrg), // 98標準グラフィックで画面幅80桁超えを認める
+	PFVAL("KEEPF8E8", PFRO_BOOL,		&np2cfg.keepF8E8), // F8E8:0000-003Fの扱い 0=全書き換え, 1=必要部分のみ書き換え, 2=書き換えない（BIOS.ROMの内容維持） 
 	
 
 	// OS依存？

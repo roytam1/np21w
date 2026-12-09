@@ -11,6 +11,7 @@
 #include	"pccore.h"
 #include	"iocore.h"
 #include	"keystat.h"
+#include	"bios/bios.h"
 
 
 // ---- Keyboard
@@ -159,375 +160,332 @@ void keyboard_changeclock(void) {
 // ---- RS-232C
 
 	COMMNG	cm_rs232c = NULL;
-	
-// RS-232C 受信バッファサイズ
-#define RS232C_BUFFER		(1 << 6)
-#define RS232C_BUFFER_MASK	(RS232C_BUFFER - 1)
-// RS-232C 受信バッファにあるデータが（RS232C_BUFFER_CLRC×8÷ボーレート）秒間読み取られなければ捨てる（根拠なしで感覚的に指定）
-#define RS232C_BUFFER_CLRC	16
 
-static UINT8 rs232c_buf[RS232C_BUFFER]; // RS-232C 受信リングバッファ　本来は存在すべきでないがWindows経由の通信はリアルタイムにならない以上仕方なし（値に根拠なし）
-static UINT8 rs232c_buf_rpos = 0; // RS-232C 受信リングバッファ 読み取り位置
-static UINT8 rs232c_buf_wpos = 0; // RS-232C 受信リングバッファ 書き込み位置
-static int rs232c_removecounter = 0; // データ破棄チェック用カウンタ
+#define RS232C_HOST_SIZE 4096
+#define RS232C_HOST_WRITE_MAX 1024
+#define RS232C_FIFO_SIZE 16
+#define RS232C_IRQ_TX 1
+#define RS232C_IRQ_RX 2
+#define RS232C_IRQ_RXEND 4
 
-// RS-232C FIFO送信バッファサイズ
-#define RS232C_FIFO_WRITEBUFFER		256
-#define RS232C_FIFO_WRITEBUFFER_MASK	(RS232C_FIFO_WRITEBUFFER - 1)
-static UINT8 rs232c_fifo_writebuf[RS232C_FIFO_WRITEBUFFER]; // RS-232C FIFO送信リングバッファ
-static int rs232c_fifo_writebuf_rpos = 0; // RS-232C FIFO送信リングバッファ 読み取り位置
-static int rs232c_fifo_writebuf_wpos = 0; // RS-232C FIFO送信リングバッファ 書き込み位置
+static struct {
+	UINT8 rxhost[RS232C_HOST_SIZE];
+	UINT8 txhost[RS232C_HOST_SIZE];
+	UINT rxhr, rxhw, rxhn;
+	UINT txhr, txhw, txhn;
+	UINT8 rx[RS232C_FIFO_SIZE];
+	UINT8 tx[RS232C_FIFO_SIZE];
+	UINT rxr, rxw, rxn;
+	UINT txr, txw, txn;
+	UINT8 shift;
+	UINT8 shifting;
+	UINT8 hostpending;
+	UINT8 rxidle;
+	UINT8 txsignals;
+	UINT8 rxirqwait;
+	UINT8 modem;
+	UINT8 modemdelta;
+	UINT8 modemvalid;
+} uart;
 
-// RS-232C 送信リトライ
-static void rs232c_writeretry() {
-
-	int ret;
-//#if defined(SUPPORT_RS232C_FIFO)
-//	// FIFOモードの時
-//	if(rs232cfifo.port138 & 0x1){
-//		if(rs232c_fifo_writebuf_wpos == rs232c_fifo_writebuf_rpos) return; // バッファ空なら何もしない
-//	}else
-//#endif
-//	{
-		if((rs232c.result & 0x4) != 0) {
-			return; // TxEMPを見て既に送信完了しているか確認（完了なら送信不要）
-		}
-	//}
-	if (cm_rs232c) {
-		cm_rs232c->writeretry(cm_rs232c); // 送信リトライ
-		ret = cm_rs232c->lastwritesuccess(cm_rs232c); // 送信成功かチェック
-		if(ret==0){
-			return; // 失敗していたら次に持ち越し
-		}
 #if defined(SUPPORT_RS232C_FIFO)
-		// FIFOモードの時
-		if(rs232cfifo.port138 & 0x1){
-			int fifowbufused;
-			
-			// バッファ読み取り位置を進める
-			rs232c_fifo_writebuf_rpos = (rs232c_fifo_writebuf_rpos+1) & RS232C_FIFO_WRITEBUFFER_MASK;
-			
-			fifowbufused = (rs232c_fifo_writebuf_wpos - rs232c_fifo_writebuf_rpos) & RS232C_FIFO_WRITEBUFFER_MASK;
-			if(fifowbufused > RS232C_FIFO_WRITEBUFFER * 3 / 4){
-				rs232c.result &= ~0x1; // バッファフルならTxRDYを下ろす
-			}else{
-				rs232c.result |= 0x1; // バッファ空きならTxRDYを立てる
-			}
-			if(!(rs232c.result & 0x5)){
-				// バッファフルなら割り込みは止めておく
-			}else{
-				if (sysport.c & 6) { // TxEMP, TxRDYで割り込み？
-					rs232c.send = 0;
+static void rs232c_sample_modem(void);
+#endif
+
+static BOOL rs232c_fifomode(void) {
 #if defined(SUPPORT_RS232C_FIFO)
-					rs232cfifo.irqflag = 1;
+	return (rs232cfifo.port138 & 1) != 0;
+#else
+	return FALSE;
 #endif
-					pic_setirq(4); // 割り込み
-				}
-			}
-			// バッファに溜まっているデータを書けるだけ書く
-			while(fifowbufused = ((rs232c_fifo_writebuf_wpos - rs232c_fifo_writebuf_rpos) & RS232C_FIFO_WRITEBUFFER_MASK)){
-				if(fifowbufused > RS232C_FIFO_WRITEBUFFER * 3 / 4){
-					rs232c.result &= ~0x1; // バッファフルならTxRDYを下ろす
-				}else{
-					rs232c.result |= 0x1; // バッファ空きならTxRDYを立てる
-				}
-				cm_rs232c->write(cm_rs232c, (UINT8)rs232c_fifo_writebuf[rs232c_fifo_writebuf_rpos]);
-				ret = cm_rs232c->lastwritesuccess(cm_rs232c);
-				if(!ret){
-					return; // まだ書き込めないので待つ
-				}else{
-					// バッファ読み取り位置を進める
-					rs232c_fifo_writebuf_rpos = (rs232c_fifo_writebuf_rpos+1) & RS232C_FIFO_WRITEBUFFER_MASK;
-				}
-			}
-			rs232c.result |= 0x5; // バッファ空きならTxEMP,TxRDYを立てる
-			cm_rs232c->endblocktranster(cm_rs232c); // ブロック転送モード解除
-		}else
-#endif
-		{
-			rs232c.result |= 0x5; // 送信成功したらTxEMP, TxRDYを立てる
-		}
-		if (sysport.c & 6) { // TxEMP, TxRDYで割り込み？
-			rs232c.send = 0;
-#if defined(SUPPORT_RS232C_FIFO)
-			rs232cfifo.irqflag = 1;
-#endif
-			pic_setirq(4); // 割り込み
-		}
-		else {
-			rs232c.send = 1; // 送信済みフラグを立てる（TxRE, TxEEビットが立つと割り込み発生）
-		}
-	}
 }
 
-// RS-232C 初期化 np2起動時に1回だけ呼ばれる
-void rs232c_construct(void) {
+static UINT rs232c_capacity(void) {
+	return rs232c_fifomode() ? RS232C_FIFO_SIZE : 1;
+}
 
-	if(cm_rs232c){
-		commng_destroy(cm_rs232c);
+static BOOL rs232c_rx_irq_enabled(void) {
+	if (!(rs232c.cmd & 4)) return FALSE;
+//#if defined(SUPPORT_RS232C_FIFO)
+//	if (rs232c_fifomode()) return TRUE;
+//#endif
+	return (sysport.c & 1) != 0;
+}
+
+static BOOL rs232c_ctsblocked(void) {
+#if defined(_WINDOWS)
+	if (cm_rs232c && cm_rs232c->connect == COMCONNECT_SERIAL) {
+		return cm_rs232c->msg(cm_rs232c, COMMSG_GETCTS, 0) < 0;
 	}
+#endif
+	return FALSE;
+}
+
+static void rs232c_update_status(void) {
+	// FIFOのTxRDYはFIFOが空で送信待ちの時に立てる
+	rs232c.result &= ~7;
+	if (!uart.txn) rs232c.result |= 1;
+	if (uart.rxn) {
+		rs232c.result |= 2;
+		rs232c.data = uart.rx[uart.rxr];
+	}
+	if (!uart.shifting && (!rs232c_fifomode() || !uart.txn)) rs232c.result |= 4;
+}
+
+#if defined(SUPPORT_RS232C_FIFO)
+static UINT rs232c_rxtrigger(void) {
+	static const UINT trigger[4] = {1, 4, 8, 14};
+	return trigger[(rs232cfifo.port138 >> 6) & 3];
+}
+#endif
+
+static void rs232c_irq_update(void) {
+	UINT8 txsignals = 0;
+	BOOL rxenabled = rs232c_rx_irq_enabled();
+	BOOL rx = rxenabled && (rs232c.result & 2);
+	if (rs232c.cmd & 1) {
+		if ((sysport.c & 4) && (rs232c.result & 1) &&
+			(rs232c_fifomode() || !rs232c_ctsblocked())) txsignals |= 4;
+		if ((sysport.c & 2) && (rs232c.result & 4)) txsignals |= 2;
+	}
+#if defined(SUPPORT_RS232C_FIFO)
+	if (rs232c_fifomode()) {
+		if (!rxenabled) {
+			rs232cfifo.irqflag &= ~(RS232C_IRQ_RX | RS232C_IRQ_RXEND);
+			uart.rxirqwait = 0;
+		}
+		else if (!rx) {
+			// FIFOが空になっても受信終了通知は136hで確認されるまで保持
+			rs232cfifo.irqflag &= ~RS232C_IRQ_RX;
+			uart.rxirqwait = 0;
+		}
+		else {
+			// 新たな受信が始まったら前の空状態の通知は無効
+			rs232cfifo.irqflag &= ~RS232C_IRQ_RXEND;
+			// 閾値未満の受信も04hで通知　06hは従来の受信終了通知限定
+			if (!uart.rxirqwait && (uart.rxn >= rs232c_rxtrigger() || uart.rxidle >= 4)) {
+				rs232cfifo.irqflag |= RS232C_IRQ_RX;
+			}
+		}
+		// TxRDY/TxEMPは独立
+		if (txsignals & ~uart.txsignals) rs232cfifo.irqflag |= RS232C_IRQ_TX;
+		if (!txsignals) rs232cfifo.irqflag &= ~RS232C_IRQ_TX;
+		uart.txsignals = txsignals;
+		if (rs232cfifo.irqflag) pic_setirq(4);
+		else pic_resetirq(4);
+		return;
+	}
+#endif
+	if (rx || txsignals) pic_setirq(4);
+	else pic_resetirq(4);
+}
+
+void rs232c_irq_enable_changed(void) {
+	rs232c_irq_update();
+}
+
+static void rs232c_rx_reset(BOOL host) {
+	uart.rxr = uart.rxw = uart.rxn = 0;
+	uart.rxidle = 0;
+	uart.rxirqwait = 0;
+	if (host) uart.rxhr = uart.rxhw = uart.rxhn = 0;
+#if defined(SUPPORT_RS232C_FIFO)
+	rs232cfifo.irqflag &= ~(RS232C_IRQ_RX | RS232C_IRQ_RXEND);
+#endif
+	rs232c_update_status();
+}
+
+static void rs232c_tx_reset(void) {
+	// FIFOリセットは未送信の保持レジスタだけ破棄
+	// 送信シフトレジスタおよびホストのバッファデータはそのまま送る
+	uart.txr = uart.txw = uart.txn = 0;
+	uart.txsignals = 0;
+#if defined(SUPPORT_RS232C_FIFO)
+	rs232cfifo.irqflag &= ~RS232C_IRQ_TX;
+#endif
+	rs232c_update_status();
+}
+
+void rs232c_construct(void) {
+	if (cm_rs232c) commng_destroy(cm_rs232c);
 	cm_rs232c = NULL;
 }
 
-// RS-232C 初期化 np2終了時に1回だけ呼ばれる
 void rs232c_destruct(void) {
-
 	commng_destroy(cm_rs232c);
 	cm_rs232c = NULL;
 }
 
-// RS-232C ポートオープン 実際にアクセスされるまでポートオープンされない仕様
 void rs232c_open(void) {
-
 	if (cm_rs232c == NULL) {
 		cm_rs232c = commng_create(COMCREATE_SERIAL, FALSE);
-	}
-}
-
-// RS-232C 通信用コールバック ボーレート÷8 回/秒で呼ばれる（例: 2400bpsなら2400/8 = 300回/秒）
-void rs232c_callback(void) {
-
-	BOOL	intr = FALSE; // 割り込みフラグ
-	BOOL	fifomode = FALSE; // FIFOモードフラグ
-	int		bufused; // 受信リングバッファ使用量
-	BOOL	bufremoved = FALSE;
-	
-	// 開いていなければRS-232Cポートオープン
-	rs232c_open();
-
-	// 送信に失敗していたらリトライ
-	rs232c_writeretry();
-
-	// 受信リングバッファの使用状況を取得
-	bufused = (rs232c_buf_wpos - rs232c_buf_rpos) & RS232C_BUFFER_MASK;
-	if(bufused==0){
-		rs232c_removecounter = 0; // バッファが空なら古いデータ削除カウンタをリセット
-	}
-	
-	// 受信可（uPD8251 Recieve Enable）をチェック
-	if(!(rs232c.cmd & 0x04) && bufused==0) {
-		// 受信禁止で受信バッファが空ならなら受信処理をしない
-	}else{
-		// 受信可能あるいは受信バッファに残りがあれば処理する
+		if (cm_rs232c) {
+			if (rs232c.pos >= 2 || ((pit.ch + 2)->flag & PIT_FLAG_I)) {
+				pit_setrs232cspeed((pit.ch + 2)->value);
+			}
 #if defined(SUPPORT_RS232C_FIFO)
-		// FIFOモードチェック
-		fifomode = (rs232cfifo.port138 & 0x1);
-		if(fifomode){
-			rs232c_removecounter = 0; // FIFOモードでは古いデータを消さない
-			if(bufused == RS232C_BUFFER-1){
-				if(!rs232cfifo.irqflag){
-					// 割り込みが消えていたら割り込み原因をセットして割り込み
-					rs232cfifo.irqflag = 2;
-					pic_setirq(4);
-				}
-				return; // バッファがいっぱいなら待機
-			}
-			if(rs232cfifo.irqflag){
-				return; // 割り込み原因フラグが立っていれば待機
-			}
-		}
+			rs232c_vfast_setrs232cspeed(rs232cfifo.vfast);
 #endif
+			cm_rs232c->msg(cm_rs232c, COMMSG_SETCOMMAND, (INTPTR)&rs232c.cmd);
+		}
+	}
+}
 
-		// 古いデータ削除カウンタをインクリメント
-		rs232c_removecounter = (rs232c_removecounter + 1) % RS232C_BUFFER_CLRC;
-		if (bufused > 0 && rs232c_removecounter==0 || bufused == RS232C_BUFFER-1){
-			rs232c_buf_rpos = (rs232c_buf_rpos+1) & RS232C_BUFFER_MASK; // カウンタが1周したら一番古いものを捨てる
-			bufremoved = TRUE;
-		}
-		// 受信可（uPD8251 Recieve Enable）の時、ポートから次のデータ読み取り
-		if ((rs232c.cmd & 0x04) && (cm_rs232c) && (cm_rs232c->read(cm_rs232c, &rs232c_buf[rs232c_buf_wpos]))) {
-			rs232c_buf_wpos = (rs232c_buf_wpos+1) & RS232C_BUFFER_MASK; // 読み取れたらバッファ書き込み位置を進める
-		}
-		// バッファにデータがあればI/Oポート読み取りデータにセットして割り込み
-		if (rs232c_buf_rpos != rs232c_buf_wpos) {
-			rs232c.data = rs232c_buf[rs232c_buf_rpos]; // データを1つ取り出し
-			if(!(rs232c.result & 2) || bufremoved) { // RxRDYが既に立っていれば何もしない → 一部ソフト不具合発生のためバッファが破棄されたときのみ再割り込み
-				rs232c.result |= 2; // RxRDYを立てる
-#if defined(SUPPORT_RS232C_FIFO)
-				if(fifomode){
-					// FIFOモードの時割り込み原因をセット
-					rs232cfifo.irqflag = 2;
-					//OutputDebugString(_T("READ INT!\n"));
-					intr = TRUE;
-				}else
+static void rs232c_host_receive(void) {
+	UINT i;
+	if (!cm_rs232c || !(rs232c.cmd & 4)) return;
+	for (i = 0; i < 64 && uart.rxhn < RS232C_HOST_SIZE; i++) {
+		if (!cm_rs232c->read(cm_rs232c, &uart.rxhost[uart.rxhw])) break;
+		uart.rxhw = (uart.rxhw + 1) % RS232C_HOST_SIZE;
+		uart.rxhn++;
+	}
+}
+
+BOOL rs232c_host_tx_pending(void) {
+	return uart.txhn != 0 || uart.hostpending != 0;
+}
+
+void rs232c_host_transmit(void) {
+	UINT i;
+	UINT limit = 64;
+	if (!cm_rs232c) return;
+#if defined(COMMNG_SUPPORT_WRITEBLOCK)
+	if (cm_rs232c->connect == COMCONNECT_SERIAL) limit = RS232C_HOST_WRITE_MAX;
 #endif
-				if (sysport.c & 1) {
-					// FIFOモードでないとき、RxREビット（RxRDY割り込み有効）が立っていたら割り込み
-					intr = TRUE;
-				}
+	// バックエンドに渡したデータの送信完了まで次のデータは渡さない。
+	if (uart.hostpending) {
+		cm_rs232c->writeretry(cm_rs232c);
+		if (!cm_rs232c->lastwritesuccess(cm_rs232c)) return;
+		uart.hostpending = 0;
+	}
+	for (i = 0; i < limit && uart.txhn;) {
+		UINT size = 1;
+#if defined(COMMNG_SUPPORT_WRITEBLOCK)
+		INTPTR accepted = 0;
+		if (cm_rs232c->connect == COMCONNECT_SERIAL) {
+			COMWRITEBLOCK block;
+			// リングバッファの連続領域をそのまま渡す。
+			block.data = &uart.txhost[uart.txhr];
+			block.size = RS232C_HOST_SIZE - uart.txhr;
+			if (block.size > uart.txhn) block.size = uart.txhn;
+			if (block.size > limit - i) block.size = limit - i;
+			accepted = cm_rs232c->msg(cm_rs232c, COMMSG_WRITEBLOCK, (INTPTR)&block);
+			if (accepted < 0) {
+				uart.hostpending = 1;
+				break;
 			}
+			if (accepted > 0) size = (UINT)accepted;
 		}
-	}
-
-	// 送信済みフラグが立っているとき、TxRE, TxEEビット（TxRDY, TxEMP割り込み有効）が立っていたら割り込み
-	if (sysport.c & 6) {
-		if (rs232c.send) {
-			rs232c.send = 0; // 送信済みフラグ解除
-#if defined(SUPPORT_RS232C_FIFO)
-			// FIFOモードの時割り込み原因をセット
-			rs232cfifo.irqflag = 1;
-#endif
-			intr = TRUE;
-		}
-	}
-
-	// WORKAROUND: TxEMP割り込み有効の時、バッファが空ならひたすら割り込み続ける（Win3.1が送信時に永久に割り込み待ちになるのを回避）
-//#if defined(SUPPORT_RS232C_FIFO)
-//	if(!fifomode)
-//#endif
-	if (sysport.c & 2) {
-		if (!rs232c.send) {
-			intr = TRUE;
-		}
-	}
-
-	// 割り込みフラグが立っていれば割り込み
-	if (intr) {
-		pic_setirq(4);
-	}
-}
-
-// ステータス取得
-// bit 7: ~CI (RI, RING)
-// bit 6: ~CS (CTS)
-// bit 5: ~CD (DCD, RLSD)
-// bit 4: reserved
-// bit 3: reserved
-// bit 2: reserved
-// bit 1: reserved
-// bit 0: ~DSR (DR)
-UINT8 rs232c_stat(void) {
-
-	rs232c_open();
-	return(cm_rs232c->getstat(cm_rs232c));
-}
-
-// エラー状態取得 (bit0: パリティ, bit1: オーバーラン, bit2: フレーミング, bit3: ブレーク信号)
-UINT8 rs232c_geterror(void) {
-	
-	if (cm_rs232c) {
-		UINT8 errorcode = 0;
-		cm_rs232c->msg(cm_rs232c, COMMSG_GETERROR, (INT_PTR)(&errorcode));
-		return errorcode;
-	}
-	return 0;
-}
-
-// エラー消去
-void rs232c_clearerror(void) {
-	
-	if (cm_rs232c) {
-		cm_rs232c->msg(cm_rs232c, COMMSG_CLRERROR, 0);
-	}
-}
-
-// MIDI panic
-void rs232c_midipanic(void) {
-
-	if (cm_rs232c) {
-		cm_rs232c->msg(cm_rs232c, COMMSG_MIDIRESET, 0);
-	}
-}
-
-
-// ----
-
-// I/O 30h データレジスタ Write
-static void IOOUTCALL rs232c_o30(UINT port, REG8 dat) {
-
-	static int lastfail = 0;
-	int ret;
-	BOOL	fifomode = FALSE; // FIFOモードフラグ
-
-#if defined(SUPPORT_RS232C_FIFO)
-	// FIFOモードでないとき130hは無効
-	fifomode = (rs232cfifo.port138 & 0x1);
-	if(!fifomode && port==0x130){
-		lastfail = 0;
-		return;
-	}
-#endif
-	if(!(rs232c.cmd & 0x01)) return; // 送信禁止なら抜ける
-	if (cm_rs232c) {
-		rs232c_writeretry();
-#if defined(SUPPORT_RS232C_FIFO)
-		// FIFOモードの時
-		if(fifomode){
-			int fifowbufused;
-
-			// バッファに入れる
-			fifowbufused = (rs232c_fifo_writebuf_wpos - rs232c_fifo_writebuf_rpos) & RS232C_FIFO_WRITEBUFFER_MASK;
-			if(fifowbufused == RS232C_FIFO_WRITEBUFFER-1){
-				rs232c_fifo_writebuf_rpos = (rs232c_fifo_writebuf_rpos+1) & RS232C_FIFO_WRITEBUFFER_MASK; // カウンタが1周したら一番古いものを捨てる
-			}
-			rs232c.result &= ~0x4; // TxEMPを消す
-			if(fifowbufused > RS232C_FIFO_WRITEBUFFER * 3 / 4){
-				rs232c.result &= ~0x1; // バッファフルならTxRDYを下ろす
-			}else{
-				rs232c.result |= 0x1; // バッファ空きならTxRDY立てる
-			}
-			rs232c_fifo_writebuf[rs232c_fifo_writebuf_wpos] = dat;
-			rs232c_fifo_writebuf_wpos = (rs232c_fifo_writebuf_wpos+1) & RS232C_FIFO_WRITEBUFFER_MASK; // バッファ書き込み位置を進める
-			// バッファに溜まっているデータを書けるだけ書く
-			while(fifowbufused = ((rs232c_fifo_writebuf_wpos - rs232c_fifo_writebuf_rpos) & RS232C_FIFO_WRITEBUFFER_MASK)){
-				if(fifowbufused > RS232C_FIFO_WRITEBUFFER * 3 / 4){
-					rs232c.result &= ~0x1; // バッファフルならTxRDYを下ろす
-				}else{
-					rs232c.result |= 0x1; // バッファ空きならTxRDY立てる
-				}
-				cm_rs232c->write(cm_rs232c, (UINT8)rs232c_fifo_writebuf[rs232c_fifo_writebuf_rpos]);
-				ret = cm_rs232c->lastwritesuccess(cm_rs232c);
-				if(!ret){
-					if(fifowbufused > RS232C_FIFO_WRITEBUFFER / 2){
-						cm_rs232c->beginblocktranster(cm_rs232c); // バッファが半分以上埋まっていたらブロック転送モードに変更
-					}
-					if(!(rs232c.result & 0x5)){
-						// バッファフルなら割り込みは止めておく
-					}else{
-						// 1byteでも書けていたら割り込み
-						if (sysport.c & 6) { // TxEMP, TxRDYで割り込み？
-							rs232c.send = 0;
-#if defined(SUPPORT_RS232C_FIFO)
-							rs232cfifo.irqflag = 1;
-#endif
-							pic_setirq(4); // 割り込み
-						}
-						lastfail = 1;
-					}
-					return; // まだ書き込めないので待つ
-				}else{
-					// バッファ読み取り位置を進める
-					rs232c_fifo_writebuf_rpos = (rs232c_fifo_writebuf_rpos+1) & RS232C_FIFO_WRITEBUFFER_MASK;
-				}
-			}
-			rs232c.result |= 0x5; // バッファ空ならTxEMP,TxRDYを立てる
-			cm_rs232c->endblocktranster(cm_rs232c); // ブロック転送モード解除
-		}else
+		if (!accepted)
 #endif
 		{
-			cm_rs232c->write(cm_rs232c, (UINT8)dat);
-			ret = cm_rs232c->lastwritesuccess(cm_rs232c);
-			rs232c.result &= ~0x5; // 送信中はTxEMP, TxRDYを下ろす
-			if(!ret){
-				lastfail = 1;
-				return; // まだ書き込めないので待つ
-			}
-			rs232c.result |= 0x5; // 送信成功したらTxEMP, TxRDYを立てる
+			if (i >= 64) break;
+			cm_rs232c->write(cm_rs232c, uart.txhost[uart.txhr]);
+		}
+		uart.txhr = (uart.txhr + size) % RS232C_HOST_SIZE;
+		uart.txhn -= size;
+		i += size;
+		if (!cm_rs232c->lastwritesuccess(cm_rs232c)) {
+			uart.hostpending = 1;
+			break;
 		}
 	}
-	if (lastfail && (sysport.c & 6)) {
-		// 前回失敗していたら即割り込み
-		rs232c.send = 0;
+}
+
+static void rs232c_tx_start(void) {
+	if (!uart.shifting && uart.txn && (rs232c.cmd & 1) &&
+		(rs232c_fifomode() || !rs232c_ctsblocked())) {
+		uart.shift = uart.tx[uart.txr];
+		uart.txr = (uart.txr + 1) % RS232C_FIFO_SIZE;
+		uart.txn--;
+		uart.shifting = 1;
+	}
+}
+
+// 通信設定の適用
+void rs232c_applyconfig(void) {
+#if defined(_WINDOWS)
 #if defined(SUPPORT_RS232C_FIFO)
-		rs232cfifo.irqflag = 1;
+	if (!(rs232cfifo.vfast & 0x80))
 #endif
-		pic_setirq(4);
+	{
+		if ((pit.ch[2].ctrl & PIT_CTRL_RL) == PIT_RL_ALL && (pit.ch[2].flag & PIT_FLAG_W)) return;
 	}
-	else {
-		rs232c.send = 1; // 割り込みがボーレートよりも高速にならないようにする
+	if (cm_rs232c && cm_rs232c->connect == COMCONNECT_SERIAL) {
+		cm_rs232c->msg(cm_rs232c, COMMSG_APPLYCONFIG, 0);
 	}
-	lastfail = 0;
-	(void)port;
+#endif
+}
+
+// 1文字時間ごとに呼ばれる
+void rs232c_callback(void) {
+	rs232c_open();
+	rs232c_applyconfig();
+#if defined(SUPPORT_RS232C_FIFO)
+	if (rs232c_fifomode()) rs232c_sample_modem();
+#endif
+	rs232c_host_receive();
+	rs232c_host_transmit();
+	if (uart.rxirqwait) uart.rxirqwait--;
+	if ((rs232c.cmd & 4) && uart.rxhn && uart.rxn < rs232c_capacity()) {
+		uart.rx[uart.rxw] = uart.rxhost[uart.rxhr];
+		uart.rxw = (uart.rxw + 1) % RS232C_FIFO_SIZE;
+		uart.rxn++;
+		uart.rxhr = (uart.rxhr + 1) % RS232C_HOST_SIZE;
+		uart.rxhn--;
+		uart.rxidle = 0;
+	}
+	else if (uart.rxn && uart.rxidle < 255) {
+		uart.rxidle++;
+	}
+	if (uart.shifting && uart.txhn < RS232C_HOST_SIZE) {
+		uart.txhost[uart.txhw] = uart.shift;
+		uart.txhw = (uart.txhw + 1) % RS232C_HOST_SIZE;
+		uart.txhn++;
+		uart.shifting = 0;
+	}
+	rs232c_tx_start();
+	rs232c_host_transmit();
+	rs232c_update_status();
+	rs232c_irq_update();
+}
+
+UINT8 rs232c_stat(void) {
+	rs232c_open();
+	return cm_rs232c ? cm_rs232c->getstat(cm_rs232c) : 0xf1;
+}
+
+UINT8 rs232c_geterror(void) {
+	UINT8 errorcode = 0;
+	if (cm_rs232c) cm_rs232c->msg(cm_rs232c, COMMSG_GETERROR, (INTPTR)&errorcode);
+	return errorcode;
+}
+
+void rs232c_clearerror(void) {
+	if (cm_rs232c) cm_rs232c->msg(cm_rs232c, COMMSG_CLRERROR, 0);
+}
+
+void rs232c_midipanic(void) {
+	if (cm_rs232c) cm_rs232c->msg(cm_rs232c, COMMSG_MIDIRESET, 0);
+}
+
+static void IOOUTCALL rs232c_o30(UINT port, REG8 dat) {
+	if (port == 0x130 && !rs232c_fifomode()) return;
+	if (rs232c_fifomode() && !(rs232c.cmd & 1)) return;
+	rs232c_open();
+	if (!nevent_iswork(NEVENT_RS232C)) pit_rs232c_rearm();
+	if (uart.txn >= rs232c_capacity()) return; // 未送信データを上書きしない
+	uart.tx[uart.txw] = dat;
+	uart.txw = (uart.txw + 1) % RS232C_FIFO_SIZE;
+	uart.txn++;
+	rs232c_tx_start();
+	rs232c_update_status();
+#if defined(SUPPORT_RS232C_FIFO)
+	rs232cfifo.irqflag &= ~RS232C_IRQ_TX;
+	// 送信データ追加
+	uart.txsignals = 0;
+	if (rs232c_fifomode() && !rs232cfifo.irqflag) pic_resetirq(4);
+#endif
 }
 
 // I/O 32h モードセット,コマンドワード Write
@@ -544,6 +502,9 @@ static void IOOUTCALL rs232c_o32(UINT port, REG8 dat) {
 	}
 	switch(rs232c.pos) {
 		case 0x00:			// reset
+			rs232c_rx_reset(TRUE);
+			uart.shifting = 0;
+			rs232c_tx_reset();
 			rs232c_clearerror();
 			rs232c.pos++;
 			break;
@@ -582,247 +543,140 @@ static void IOOUTCALL rs232c_o32(UINT port, REG8 dat) {
 				}
 			}
 			pit_setrs232cspeed((pit.ch + 2)->value);
+			pit_rs232c_rearm();
 			rs232c.pos++;
 			break;
 
 		case 0x02:			// cmd
-			//sysport.c &= ~7;
-			//sysport.c |= (dat & 7);
-			//rs232c.pos++;
 			if(dat & 0x40){
 				// reset
 				rs232c.pos = 1;
+				rs232c_rx_reset(TRUE);
+				uart.shifting = 0;
+				rs232c_tx_reset();
 				rs232c_clearerror();
 			}
 			if(dat & 0x10){
 				rs232c_clearerror();
 			}
-			if(!(rs232c.cmd & 0x04) && (dat & 0x04)){
-				if (cm_rs232c) {
-					cm_rs232c->msg(cm_rs232c, COMMSG_PURGE, (INTPTR)&rs232c.cmd);
-				}
-			}
 			rs232c.cmd = dat;
 			if (cm_rs232c) {
 				cm_rs232c->msg(cm_rs232c, COMMSG_SETCOMMAND, (INTPTR)&rs232c.cmd);
 			}
+			if (!nevent_iswork(NEVENT_RS232C)) pit_rs232c_rearm();
+			rs232c_irq_update();
 			break;
 	}
 	(void)port;
 }
 
-// I/O 30h データレジスタ Read
+// I/O 30h / 130h データレジスタ
 static REG8 IOINPCALL rs232c_i30(UINT port) {
-
 	UINT8 ret = rs232c.data;
-
+	if (port == 0x130 && !rs232c_fifomode()) return 0xff;
+	if (uart.rxn) {
+		ret = uart.rx[uart.rxr];
+		uart.rxr = (uart.rxr + 1) % RS232C_FIFO_SIZE;
+		uart.rxn--;
+		uart.rxidle = 0;
+		uart.rxirqwait = 0;
+		rs232c.data = ret;
+		rs232c_update_status();
 #if defined(SUPPORT_RS232C_FIFO)
-	// FIFOモードでないとき130hは無効
-	if(!(rs232cfifo.port138 & 0x1) && port==0x130){
-		return 0xff;
-	}
-#endif
-	
-	rs232c_writeretry();
-
-#if defined(SUPPORT_RS232C_FIFO)
-	if(port==0x130){
-		if (rs232c_buf_rpos == rs232c_buf_wpos) {
-			// 無理矢理読む
-			if ((cm_rs232c) && (cm_rs232c->read(cm_rs232c, &rs232c_buf[rs232c_buf_wpos]))) {
-				rs232c_buf_wpos = (rs232c_buf_wpos+1) & RS232C_BUFFER_MASK;
-				rs232c.data = rs232c_buf[rs232c_buf_rpos]; // データを1つ取り出し
-				ret = rs232c.data;	// 内容が変わっているので更新
-			}
-		}
-	}
-#endif
-	if (rs232c_buf_rpos != rs232c_buf_wpos) {
-		rs232c_buf_rpos = (rs232c_buf_rpos+1) & RS232C_BUFFER_MASK; // バッファ読み取り位置を1進める
-		rs232c.data = rs232c_buf[rs232c_buf_rpos]; // データを1つ取り出し
-	}
-#if defined(SUPPORT_RS232C_FIFO)
-	if(port==0x130){
-		if (rs232c_buf_rpos != rs232c_buf_wpos) { // 受信すべきデータがあるか確認
-			int bufused; // 受信リングバッファ使用量
-			// 受信リングバッファの使用状況を取得
-			bufused = (rs232c_buf_wpos - rs232c_buf_rpos) & RS232C_BUFFER_MASK;
-
-			rs232c.data = rs232c_buf[rs232c_buf_rpos]; // 次のデータを取り出し
-
-			if(bufused > RS232C_BUFFER * 3 / 4){
-				// バッファ残りが少ないので急いで割り込み
-				//if (sysport.c & 1) {
-					rs232cfifo.irqflag = 2;
-					pic_setirq(4);
-				//}
-			}
-			//OutputDebugString(_T("READ!\n"));
-		}else{
-			rs232c.result &= ~0x2;
-			rs232cfifo.irqflag = 3;
-			pic_setirq(4);
-			//rs232c.data = 0xff;
-			//pic_resetirq(4);
-			//OutputDebugString(_T("READ END!\n"));
-		}
-	}else
-#endif
-	{
-		int bufused; // 受信リングバッファ使用量
-		// 受信リングバッファの使用状況を取得
-		bufused = (rs232c_buf_wpos - rs232c_buf_rpos) & RS232C_BUFFER_MASK;
-		if(bufused > RS232C_BUFFER * 3 / 4){
-			// バッファ残りが少ないので急いで割り込み
-			if (sysport.c & 1) {
-				// FIFOモードでないとき、RxREビット（RxRDY割り込み有効）が立っていたら割り込み
+		if (rs232c_fifomode()) {
+			if (uart.rxn < rs232c_rxtrigger()) rs232cfifo.irqflag &= ~RS232C_IRQ_RX;
+			// 最後の受信データを読み出した時だけ受信終了通知
+			// 空のFIFOを再度読んでも再割り込みしない
+			if (!uart.rxn && rs232c_rx_irq_enabled()) {
+				rs232cfifo.irqflag |= RS232C_IRQ_RXEND;
 				pic_setirq(4);
 			}
-		}else{
-			// 余裕があるので次のCallbackのタイミングで割り込み
-			rs232c.result &= ~0x2; // RxRDYを消す
+			else if (!rs232cfifo.irqflag) {
+				pic_resetirq(4);
+			}
 		}
+		else
+#endif
+		if (!(rs232c.result & 2) && !((rs232c.cmd & 1) &&
+			((sysport.c & 4 && rs232c.result & 1 && !rs232c_ctsblocked()) ||
+			(sysport.c & 2 && rs232c.result & 4)))) pic_resetirq(4);
 	}
-	rs232c_removecounter = 0;
-	return(ret);
+	return ret;
 }
 
-// I/O 32h ステータス Read
 static REG8 IOINPCALL rs232c_i32(UINT port) {
-
-	UINT8 ret;
-
-	rs232c_writeretry();
-	
-	ret = rs232c.result;
-	ret |= (rs232c_geterror() & 7) << 3;
-	if (!(rs232c_stat() & 0x01)) {
-		return(ret | 0x80);
-	}
-	else {
-		(void)port;
-		return(ret | 0x00);
-	}
+	UINT8 ret = rs232c.result | ((rs232c_geterror() & ((rs232c.rawmode & 3) ? 0x0f : 7)) << 3);
+	(void)port;
+	if (!(rs232c_stat() & 1)) ret |= 0x80;
+	return ret;
 }
 
-/*
- * I/O 132h FIFO ラインステータス
- * bit 3～7について UNDOCUMENTED 9801/9821 Vol.2に記載の内容は誤り
- * 
- * bit 7: 不明
- * bit 6: ブレイク信号受信
- * bit 5: フレーミングエラー
- * bit 4: オーバーランエラー
- * bit 3: パリティエラー
- * bit 2: RxRDY
- * bit 1: TxRDY
- * bit 0: TxEMP
- */
-static REG8 IOINPCALL rs232c_i132(UINT port) {
-
-	UINT8 ret;
-	UINT8 err; // エラー状態(bit0: パリティ, bit1: オーバーラン, bit2: フレーミング, bit3: ブレーク信号)
-	
-	rs232c_writeretry();
-	
-	ret = rs232c.result; // bit0: TxRDY, bit1: RxRDY, bit2: TxEMP
-	err = rs232c_geterror();
-	ret = ((ret >> 2) & 0x1) | ((ret << 1) & 0x6) | ((err << 3) & 0x78);
-	
-	if (!(rs232c_stat() & 0x01)) {
-		return(ret | 0x80);
-	}
-	else {
-		(void)port;
-		return(ret | 0x00);
-	}
-}
-
-// I/O 134h モデムステータスレジスタ
 #if defined(SUPPORT_RS232C_FIFO)
+static REG8 IOINPCALL rs232c_i132(UINT port) {
+	UINT8 ret = rs232c.result;
+	(void)port;
+	ret = ((ret >> 2) & 1) | ((ret << 1) & 6) | ((rs232c_geterror() << 3) & 0x78);
+	if (!(rs232c_stat() & 1)) ret |= 0x80;
+	return ret;
+}
+
+static void rs232c_sample_modem(void) {
+	UINT8 stat = rs232c_stat();
+	UINT8 now = 0;
+	if (!(stat & 0x20)) now |= 0x80;
+	if (!(stat & 0x80)) now |= 0x40;
+	if (!(stat & 0x01)) now |= 0x20;
+	if (!(stat & 0x40)) now |= 0x10;
+	if (uart.modemvalid) uart.modemdelta |= (uart.modem ^ now) >> 4;
+	uart.modem = now;
+	uart.modemvalid = 1;
+}
+
 static REG8 IOINPCALL rs232c_i134(UINT port) {
-	
-	REG8	ret = 0;
-	static UINT8	lastret = 0;
-	UINT8	stat = rs232c_stat();
-	
-	/* stat
-	 * bit 7: ~CI (RI, RING)
-	 * bit 6: ~CS (CTS)
-	 * bit 5: ~CD (DCD, RLSD)
-	 * bit 0: ~DSR (DR)
-	 */
-	if(~stat & 0x20){
-		ret |= 0x80; // CD
-	}
-	if(~stat & 0x80){
-		ret |= 0x40; // CI
-	}
-	if(~stat & 0x01){
-		ret |= 0x20; // DR
-	}
-	if(~stat & 0x40){
-		ret |= 0x10; // CS
-	}
-	ret |= ((lastret >> 4) ^ ret) & 0xf; // diff
-	lastret = ret;
+	UINT8 ret;
 	(void)port;
-	return(ret);
+	rs232c_sample_modem();
+	ret = uart.modem | uart.modemdelta;
+	uart.modemdelta = 0;
+	return ret;
 }
 
-// I/O 136h FIFO割り込み参照レジスタ
 static REG8 IOINPCALL rs232c_i136(UINT port) {
-
-	rs232cfifo.port136 ^= 0x40;
-	
-	if(rs232cfifo.irqflag){
-		rs232cfifo.port136 &= ~0xf;
-		if(rs232cfifo.irqflag == 3){
-			rs232cfifo.port136 |= 0x6;
-			//rs232cfifo.irqflag = 0;
-			//OutputDebugString(_T("CHECK READ END INT!\n"));
-		}else if(rs232cfifo.irqflag == 2){
-			rs232cfifo.port136 |= 0x4;
-			//OutputDebugString(_T("CHECK READ INT!\n"));
-		}else if(rs232cfifo.irqflag == 1){
-			rs232cfifo.port136 |= 0x2;
-			//rs232cfifo.irqflag = 0;
-			//OutputDebugString(_T("CHECK WRITE INT!\n"));
-		}
-		rs232cfifo.irqflag &= ~0x7;
-		pic_resetirq(4);
-	}else{
-		rs232cfifo.port136 |= 0x1;
-		pic_resetirq(4);
-		//OutputDebugString(_T("NULL INT!\n"));
-	}
-
-	return(rs232cfifo.port136);
-}
-
-// I/O 138h FIFOコントロールレジスタ
-static void IOOUTCALL rs232c_o138(UINT port, REG8 dat) {
-
-	if(dat & 0x2){
-		//int i;
-		//// 受信FIFOリセット
-		//rs232c_buf_rpos = rs232c_buf_wpos;
-		//if(rs232cfifo.irqflag==2) rs232cfifo.irqflag = 0;
-		//if(cm_rs232c){
-		//	for(i=0;i<256;i++){
-		//		cm_rs232c->read(cm_rs232c, &rs232c_buf[rs232c_buf_wpos]);
-		//	}
-		//}
-		//pic_resetirq(4);
-	}
-	rs232cfifo.port138 = dat;
+	UINT8 cause = 1;
 	(void)port;
+	rs232cfifo.port136 ^= 0x40;
+	if (rs232cfifo.irqflag & RS232C_IRQ_RX) {
+		cause = 4;
+		rs232cfifo.irqflag &= ~RS232C_IRQ_RX;
+		uart.rxirqwait = 4;
+	}
+	else if (rs232cfifo.irqflag & RS232C_IRQ_RXEND) {
+		cause = 6;
+		rs232cfifo.irqflag &= ~RS232C_IRQ_RXEND;
+	}
+	else if (rs232cfifo.irqflag & RS232C_IRQ_TX) {
+		cause = 2;
+		rs232cfifo.irqflag &= ~RS232C_IRQ_TX;
+	}
+	rs232cfifo.port136 = (rs232cfifo.port136 & 0xf0) | cause;
+	pic_resetirq(4);
+	if (rs232cfifo.irqflag) pic_setirq(4);
+	return rs232cfifo.port136;
 }
-static REG8 IOINPCALL rs232c_i138(UINT port) {
 
-	UINT8 ret = rs232cfifo.port138;
-	
-	return(ret);
+static void IOOUTCALL rs232c_o138(UINT port, REG8 dat) {
+	BOOL changed = ((rs232cfifo.port138 ^ dat) & 1) != 0;
+	(void)port;
+	rs232cfifo.port138 = dat & ~6; // リセットビットは自動クリア
+	if (changed || (dat & 2)) rs232c_rx_reset(FALSE);
+	if (changed || (dat & 4)) rs232c_tx_reset();
+	if ((dat & 1) && !nevent_iswork(NEVENT_RS232C)) pit_rs232c_rearm();
+	rs232c_irq_update();
+}
+
+static REG8 IOINPCALL rs232c_i138(UINT port) {
+	(void)port;
+	return rs232cfifo.port138;
 }
 
 // V-FASTモード通信速度設定　関連: pit.c pit_setrs232cspeed
@@ -838,15 +692,8 @@ void rs232c_vfast_setrs232cspeed(UINT8 value) {
 		}; // V-FAST通信速度テーブル
 		int newspeed;
 		newspeed = speedtbl[rs232cfifo.vfast & 0xf];
-		if(newspeed != 0){
-			// 通信速度変更
-			cm_rs232c->msg(cm_rs232c, COMMSG_CHANGESPEED, (INTPTR)&newspeed);
-		}else{
-			// V-FAST通信速度テーブルにないとき、通常の速度設定にする
-			PITCH	pitch;
-			pitch = pit.ch + 2;
-			pit_setrs232cspeed(pitch->value);
-		}
+		if (!newspeed) newspeed = 9600;
+		cm_rs232c->msg(cm_rs232c, COMMSG_CHANGESPEED, (INTPTR)&newspeed);
 	}
 }
 
@@ -864,7 +711,7 @@ static void IOOUTCALL rs232c_o13a(UINT port, REG8 dat) {
 		rs232cfifo.vfast = dat;
 		rs232c_vfast_setrs232cspeed(rs232cfifo.vfast);
 	}
-	rs232cfifo.irqflag &= ~0x7;
+	pit_rs232c_rearm();
 	(void)port;
 }
 static REG8 IOINPCALL rs232c_i13a(UINT port) {
@@ -886,6 +733,8 @@ static const IOINP rs232ci30[2] = {
 
 void rs232c_reset(const NP2CFG *pConfig) {
 
+	rsbios_waitreset();
+
 	commng_destroy(cm_rs232c);
 	cm_rs232c = NULL;
 	rs232c.result = 0x05;
@@ -898,12 +747,8 @@ void rs232c_reset(const NP2CFG *pConfig) {
 	rs232c.dummyinst = 0;
 	rs232c.mul = 10 * 16;
 	rs232c.rawmode = 0;
-	rs232c_buf_rpos = 0;
-	rs232c_buf_wpos = 0;
-	rs232c_removecounter = 0;
-	rs232c_fifo_writebuf_rpos = 0;
-	rs232c_fifo_writebuf_wpos = 0;
-	
+	ZeroMemory(&uart, sizeof(uart));
+
 #if defined(SUPPORT_RS232C_FIFO)
 	ZeroMemory(&rs232cfifo, sizeof(rs232cfifo));
 #endif
@@ -942,3 +787,14 @@ void rs232c_bind(void) {
 	}
 }
 
+
+void rs232c_afterload(void) {
+	rsbios_waitreset();
+	ZeroMemory(&uart, sizeof(uart));
+	if (cm_rs232c) cm_rs232c->msg(cm_rs232c, COMMSG_SETCOMMAND, (INTPTR)&rs232c.cmd);
+#if defined(SUPPORT_RS232C_FIFO)
+	rs232cfifo.irqflag = 0;
+#endif
+	rs232c_update_status();
+	rs232c_irq_update();
+}

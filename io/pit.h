@@ -57,6 +57,8 @@ UINT pit_getcount(PITCH pitch);
 REG8 pit_getstat(PITCH pitch);
 
 void pit_setrs232cspeed(UINT16 value);
+BOOL pit_rs232c_clockrunning(void);
+void pit_rs232c_rearm(void);
 
 void itimer_reset(const NP2CFG *pConfig);
 void itimer_bind(void);

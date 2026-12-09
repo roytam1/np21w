@@ -15,7 +15,7 @@
 class CComPipe : public CComBase
 {
 public:
-	static CComPipe* CreateInstance(LPCTSTR pipename, LPCTSTR servername);
+	static CComPipe* CreateInstance(LPCTSTR pipename, LPCTSTR servername, bool reliable = false);
 
 protected:
 	CComPipe();
@@ -37,6 +37,11 @@ private:
 	UINT8 m_lastdatafail; // データを送るのに失敗していたら0以外
 	DWORD m_lastdatatime; // データを送るのに失敗した時間（あまりにも失敗し続けるようなら無視する）
 
+	bool m_reliable;
+	bool EnsureConnected(bool* disconnected = NULL);
+	UINT FinishWrite();
+	UINT ReliableRead(UINT8* pData);
+	UINT ReliableWriteRetry();
 	bool Initialize(LPCTSTR pipename, LPCTSTR servername);
 };
 

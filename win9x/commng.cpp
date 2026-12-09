@@ -116,7 +116,7 @@ COMMNG commng_create(UINT nDevice, BOOL onReset)
 #if defined(SUPPORT_NAMED_PIPE)
 		else if (pComCfg->port == COMPORT_PIPE)
 		{
-			ret = CComPipe::CreateInstance(pComCfg->pipename, pComCfg->pipeserv);
+			ret = CComPipe::CreateInstance(pComCfg->pipename, pComCfg->pipeserv, nDevice == COMCREATE_SERIAL);
 		}
 #endif
 		else if ((pComCfg->port >= COMPORT_LPT1) && (pComCfg->port <= COMPORT_LPT4))
@@ -138,6 +138,10 @@ COMMNG commng_create(UINT nDevice, BOOL onReset)
 		if(onReset) return NULL;
 		ret = new CComNull;
 	}
+	if (ret && nDevice == COMCREATE_SERIAL) {
+		ret->msg(ret, COMMSG_RS232C_RELIABLE, 1);
+	}
+
 	return ret;
 }
 

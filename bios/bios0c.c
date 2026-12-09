@@ -20,16 +20,18 @@ void bios0x0c(void) {
 	doff = GETBIOSMEM16(MEMW_RS_CH0_OFST);
 	dseg = GETBIOSMEM16(MEMW_RS_CH0_SEG);
 
+	if (!(iocore_inp8(0x32) & 2)) {
+		iocore_out8(0x00, 0x20);
+		return;
+	}
 	flag = MEMR_READ8(dseg, doff + R_FLAG);
 	data = iocore_inp8(0x30);							// データ引き取り
 	status = iocore_inp8(0x32) & 0xfc;					// ステータス
-	status |= (iocore_inp8(0x33) & 3);
+	status |= ((iocore_inp8(0x33) >> 5) & 3);
 
-#if 0
-	if (status & 0x38) {
-		iocore_out8(0x32, flag | 0x10);
+if ((status & 0x38) && (flag & RFLAG_INIT) && rs232c.pos == 2) {
+		iocore_out8(0x32, (MEMR_READ8(dseg, doff + R_CMD) & ~RCMD_IR) | RCMD_ER);
 	}
-#endif
 
 	if (!(flag & RFLAG_BFULL)) {
 		// SI/SO変換
@@ -62,6 +64,7 @@ void bios0x0c(void) {
 		}
 		// データ投棄
 		pos = MEMR_READ16(dseg, doff + R_PUTP);
+		// 実機ではステータス→データの順らしい
 		MEMR_WRITE16(dseg, pos, (UINT16)((data << 8) | status));
 
 		// 次のポインタをストア
@@ -79,17 +82,15 @@ void bios0x0c(void) {
 		if (pos == MEMR_READ16(dseg, doff + R_GETP)) {
 			flag |= RFLAG_BFULL;
 		}
-
-		// XOFFを送信？
-		if (((flag & (RFLAG_XON | RFLAG_XOFF)) == RFLAG_XON) &&
-			(cnt >= MEMR_READ16(dseg, doff + R_XON))) {
-			iocore_out8(0x30, RSCODE_XOFF);
-			flag |= RFLAG_XOFF;
-		}
 	}
 	else {
-		MEMR_WRITE8(dseg, doff + R_CMD,
-						(REG8)(MEMR_READ8(dseg, doff + R_CMD) | RFLAG_BOVF));
+		flag |= RFLAG_BOVF;
+	}
+	if (((flag & (RFLAG_XON | RFLAG_XOFF)) == RFLAG_XON) &&
+		(MEMR_READ16(dseg, doff + R_CNT) >= MEMR_READ16(dseg, doff + R_XON)) &&
+		(rs232c.cmd & RCMD_TXEN) && (iocore_inp8(0x32) & 1)) {
+		iocore_out8(0x30, RSCODE_XOFF);
+		flag |= RFLAG_XOFF;
 	}
 	MEMR_WRITE8(dseg, doff + R_INT,
 						(REG8)(MEMR_READ8(dseg, doff + R_INT) | RINT_INT));

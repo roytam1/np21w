@@ -52,8 +52,21 @@ enum {
 	COMMSG_GETERROR,
 	COMMSG_CLRERROR,
 	COMMSG_REOPEN,
+	COMMSG_RS232C_RELIABLE,
+	COMMSG_WRITEBLOCK,
+	COMMSG_GETCTS,			// 1: ON, -1: OFF, 0: unavailable
+	COMMSG_APPLYCONFIG,
 	COMMSG_USER			    = 0x80,
 };
+
+// COMMSG_WRITEBLOCK: 正の戻り値はバックエンドが引き受けたバイト数。
+// 0は非対応、-1は前の送信が保留中。引き受けたデータは完了までバックエンドが保持する。
+#define COMMNG_SUPPORT_WRITEBLOCK
+
+typedef struct {
+	const UINT8 *data;
+	UINT size;
+} COMWRITEBLOCK;
 
 struct _commng;
 typedef struct _commng	_COMMNG;		/*!< defines the instance of COMMNG */

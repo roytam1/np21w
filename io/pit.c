@@ -120,53 +120,113 @@ void beeponeshot(NEVENTITEM item) {
 
 // --- RS-232C
 
-static void setrs232cevent(UINT32 cnt, NEVENTPOSITION absolute) {
+// カウンタ2　読み出し用
+static UINT32 pit2_startclock;
 
-	if (cnt > 1) {
-		cnt *= pccore.multiple;
+static UINT32 pit2_now(void) {
+	return (UINT32)CPU_CLOCK + (UINT32)CPU_BASECLOCK - (UINT32)CPU_REMCLOCK;
+}
+
+static UINT pit2_getcount(const _PITCH *pitch) {
+	UINT32 ticks;
+
+	if (!(pitch->flag & PIT_FLAG_I) || (pitch->ctrl & PIT_STAT_CMD) || !pccore.multiple) {
+		return 0;
 	}
-	else {
-		cnt = pccore.multiple << 16;
+	// 仮
+	ticks = (UINT32)(pit2_now() - pit2_startclock) / pccore.multiple;
+	return LOW16((UINT32)pitch->value - ticks);
+
+	//if ((pitch->ctrl & 0x06) == 0x02) {
+	//	return pitch->value;
+	//}
+	//ticks = (UINT32)(pit2_now() - pit2_startclock) / pccore.multiple;
+	//if (pitch->ctrl & 0x04) {
+	//	// モード2・3
+	//	count = pitch->value ? pitch->value : 65536;
+	//	return LOW16(count - ticks % count);
+	//}
+	//// モード0・4
+	//return LOW16((UINT32)pitch->value - ticks);
+}
+
+static BOOL rs232c_vfast_enabled(void) {
+#if defined(SUPPORT_RS232C_FIFO)
+	return (rs232cfifo.vfast & 0x80) != 0;
+#else
+	return FALSE;
+#endif
+}
+
+static BOOL rs232c_pit_clockenabled(void) {
+	const _PITCH *pitch = pit.ch + 2;
+
+	if (!(pitch->flag & PIT_FLAG_I) || (pitch->ctrl & PIT_STAT_CMD)) {
+		// 未設定
+		return FALSE;
 	}
-	cnt *= rs232c.mul;
-	nevent_set(NEVENT_RS232C, cnt, rs232ctimer, absolute);
+	return (pitch->ctrl & 0x04) != 0;
+}
+
+// 文字単位でイベント発生させる
+static UINT64 rs232c_eventclock(UINT32 cnt) {
+#if defined(SUPPORT_RS232C_FIFO)
+	if (rs232c_vfast_enabled()) {
+		static const UINT speedtbl[16] = {
+			0, 115200, 57600, 38400, 28800, 0, 19200, 0,
+			14400, 0, 0, 0, 9600, 0, 0, 0
+		};
+		UINT speed = speedtbl[rs232cfifo.vfast & 15];
+		UINT mode = rs232c.rawmode;
+		UINT bits2 = 20;
+		if (mode & 3) {
+			bits2 = 2 * (6 + ((mode >> 2) & 3) + ((mode & 0x10) != 0));
+			bits2 += (mode & 0xc0) == 0xc0 ? 4 : ((mode & 0xc0) == 0x80 ? 3 : 2);
+		}
+		if (!speed) speed = 9600;
+		return ((UINT64)pccore.realclock * bits2) / (2 * speed);
+	}
+#endif
+	if (!rs232c_pit_clockenabled()) {
+		return 0;
+	}
+	if (!cnt) cnt = 65536;
+	return (UINT64)cnt * pccore.multiple * rs232c.mul;
+}
+
+static void setrs232cevent(UINT32 cnt, NEVENTPOSITION absolute) {
+	UINT64 clocks = rs232c_eventclock(cnt);
+	if (!clocks) {
+		if (rs232c_host_tx_pending()) {
+			// ホストバッファ転送残り分を送る
+			nevent_setbyms(NEVENT_RS232C, 1, rs232ctimer, absolute);
+		}
+		else {
+			nevent_reset(NEVENT_RS232C);
+		}
+		return;
+	}
+	if (clocks > 0x3fffffff) clocks = 0x3fffffff;
+	nevent_set(NEVENT_RS232C, (SINT32)clocks, rs232ctimer, absolute);
+}
+
+BOOL pit_rs232c_clockrunning(void) {
+	return rs232c_eventclock((pit.ch + 2)->value) != 0;
+}
+
+void pit_rs232c_rearm(void) {
+	setrs232cevent((pit.ch + 2)->value, NEVENT_ABSOLUTE);
 }
 
 void rs232ctimer(NEVENTITEM item) {
-
-	PITCH	pitch;
-
 	if (item->flag & NEVENT_SETEVENT) {
-		pitch = pit.ch + 2;
-		if (pitch->flag & PIT_FLAG_I) {
-			//pitch->flag &= ~PIT_FLAG_I;
+		if (rs232c_eventclock((pit.ch + 2)->value)) {
 			rs232c_callback();
 		}
-#if defined(SUPPORT_RS232C_FIFO)
-		if (rs232cfifo.vfast & 0x80) {
-			// V FASTモード
-			int speedtbl[16] = {
-				0, 115200, 57600, 38400,
-				28800, 0, 19200, 0,
-				14400, 0, 0, 0,
-				9600, 0, 0, 0,
-			};
-			int speed;
-			speed = speedtbl[rs232cfifo.vfast & 0xf];
-			if(speed != 0){
-				nevent_set(NEVENT_RS232C, pccore.realclock * 8 / speed, rs232ctimer, NEVENT_RELATIVE);
-			}else{
-				nevent_set(NEVENT_RS232C, pccore.realclock * 8 / 9600, rs232ctimer, NEVENT_RELATIVE);
-			}
-		}else
-#endif
-		if ((pitch->ctrl & 0x0c) == 0x04) {
-			// レートジェネレータ
-			setrs232cevent(pitch->value, NEVENT_RELATIVE);
-		}
 		else {
-			setrs232cevent(0, NEVENT_RELATIVE);
+			rs232c_host_transmit();
 		}
+		setrs232cevent((pit.ch + 2)->value, NEVENT_RELATIVE);
 	}
 }
 
@@ -214,6 +274,10 @@ static UINT getcount(const _PITCH *pitch) {
 #endif
 
 		case 2:
+			if (!rs232c_vfast_enabled() && !rs232c_pit_clockenabled()) {
+				// 通信中以外は疑似計算
+				return pit2_getcount(pitch);
+			}
 			clk = nevent_getremain(NEVENT_RS232C);
 			break;
 
@@ -271,7 +335,8 @@ void pit_setrs232cspeed(UINT16 value) {
 		if(!(rs232cfifo.vfast & 0x80)) // V FASTモードでは通信速度変更しない
 #endif
 		{
-			if(value > 0){
+			if (value > 0 && !((pit.ch[2].ctrl & PIT_CTRL_RL) == PIT_RL_ALL &&
+				(pit.ch[2].flag & PIT_FLAG_W))) {
 				if ((pccore.dipsw[0] & 0x30)==0x30) { // とりあえず調歩同期だけ
 					int newvalue;
 					int mul[] = {1, 1, 16, 64};
@@ -441,21 +506,26 @@ static void IOOUTCALL pit_o75(UINT port, REG8 dat) {
 
 	PITCH	pitch;
 	UINT16	oldvalue;
+	BOOL	wordwrite;
+	BOOL	waiting;
 
 	pitch = pit.ch + 2;
 	oldvalue = pitch->value;
-	if (pit_setcount(pitch, dat)) {
-		if(pitch->value != oldvalue){
-			pit_setrs232cspeed(pitch->value);
-		}
-		return;
-	}
-	if(pitch->value != oldvalue){
+	wordwrite = (pitch->ctrl & PIT_CTRL_RL) == PIT_RL_ALL;
+	waiting = pit_setcount(pitch, dat);
+	if (wordwrite && (pitch->flag & PIT_FLAG_W)) return;
+	// 下位・上位バイトの書き込みが完了したら通知
+	if (wordwrite || pitch->value != oldvalue) {
 		pit_setrs232cspeed(pitch->value);
 	}
+	if (waiting) return;
 	pitch->flag |= PIT_FLAG_I;
+	pit2_startclock = pit2_now();
 	rs232c_open();
-	setrs232cevent(pitch->value, NEVENT_ABSOLUTE);
+	if (!rs232c_vfast_enabled() || !nevent_iswork(NEVENT_RS232C)) {
+		// V-FASTはPITとは独立
+		setrs232cevent(pitch->value, NEVENT_ABSOLUTE);
+	}
 	(void)port;
 }
 
@@ -486,6 +556,12 @@ static void IOOUTCALL pit_o77(UINT port, REG8 dat) {
 		}
 		if (chnum == 1) {
 			beep_modeset();
+		}
+		if (chnum == 2 && (dat & PIT_CTRL_RL)) {
+			pitch->flag &= ~PIT_FLAG_I;
+			if (!rs232c_vfast_enabled()) {
+				pit_rs232c_rearm();
+			}
 		}
 	}
 #if defined(uPD71054)
@@ -520,6 +596,7 @@ void itimer_reset(const NP2CFG *pConfig) {
 	UINT16	beepcnt;
 
 	ZeroMemory(&pit, sizeof(pit));
+	pit2_startclock = pit2_now();
 	beepcnt = (pccore.cpumode & CPUMODE_8MHZ)?998:1229;
 	pit.ch[0].ctrl = 0x30;
 	pit.ch[0].ch = 0;

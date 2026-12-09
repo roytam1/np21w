@@ -2091,6 +2091,7 @@ const SFENTRY	*tblterm;
 	}
 #endif
 	
+	rs232c_afterload();
 	pit_setrs232cspeed((pit.ch + 2)->value);
 #if defined(SUPPORT_RS232C_FIFO)
 	rs232c_vfast_setrs232cspeed(rs232cfifo.vfast);

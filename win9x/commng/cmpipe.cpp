@@ -13,11 +13,13 @@
  * @param[in] nPort ポート番号
  * @param[in] pipename パイプの名前
  * @param[in] servername サーバーの名前
+ * @param[in] reliable 新PIPE実装
  * @return インスタンス
  */
-CComPipe* CComPipe::CreateInstance(LPCTSTR pipename, LPCTSTR servername)
+CComPipe* CComPipe::CreateInstance(LPCTSTR pipename, LPCTSTR servername, bool reliable)
 {
 	CComPipe* pSerial = new CComPipe;
+	pSerial->m_reliable = reliable;
 	if (!pSerial->Initialize(pipename, servername))
 	{
 		delete pSerial;
@@ -35,6 +37,8 @@ CComPipe::CComPipe()
 	, m_isserver(false)
 	, m_lastdata(0)
 	, m_lastdatafail(0)
+	, m_lastdatatime(0)
+	, m_reliable(false)
 {
 }
 
@@ -90,8 +94,16 @@ bool CComPipe::Initialize(LPCTSTR pipename, LPCTSTR servername)
 		m_hSerial = INVALID_HANDLE_VALUE;
 	}
 
+	m_isserver = false;
 	// クライアント接続をトライ
 	m_hSerial = CreateFile(szName, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (m_reliable && m_hSerial != INVALID_HANDLE_VALUE) {
+		DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+		if (!SetNamedPipeHandleState(m_hSerial, &mode, NULL, NULL)) {
+			CloseHandle(m_hSerial);
+			m_hSerial = INVALID_HANDLE_VALUE;
+		}
+	}
 	if (m_hSerial == INVALID_HANDLE_VALUE) {
 		// サーバーで再トライ
 		m_hSerial = CreateNamedPipe(szName, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE|PIPE_NOWAIT, 1, 1024, 1024, 500, NULL);
@@ -102,11 +114,86 @@ bool CComPipe::Initialize(LPCTSTR pipename, LPCTSTR servername)
 		//ConnectNamedPipe(m_hSerial, NULL); // With a nonblocking-wait handle, the connect operation returns zero immediately, and the GetLastError function returns ERROR_PIPE_LISTENING. とのことなので常時0
 	}
 
-	_tcscpy(m_pipename, pipename);
-	_tcscpy(m_pipeserv, servername);
+	if (m_reliable && m_isserver) ConnectNamedPipe(m_hSerial, NULL);
+	if (pipename != m_pipename) _tcscpy(m_pipename, pipename);
+	if (servername != m_pipeserv) {
+		if (servername) _tcscpy(m_pipeserv, servername);
+		else m_pipeserv[0] = 0;
+	}
 
 	return true;
 }
+
+static bool IsPipeDisconnected(DWORD error)
+{
+	return error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED ||
+		error == ERROR_NO_DATA || error == ERROR_BAD_PIPE || error == ERROR_PIPE_LISTENING;
+}
+
+bool CComPipe::EnsureConnected(bool* disconnected)
+{
+	DWORD available = 0;
+	if (disconnected) *disconnected = false;
+	if (m_hSerial == INVALID_HANDLE_VALUE) {
+		if (!Initialize(m_pipename, m_pipeserv)) {
+			if (disconnected) *disconnected = true;
+			return false;
+		}
+	}
+	if (PeekNamedPipe(m_hSerial, NULL, 0, NULL, &available, NULL)) return true;
+	DWORD err = GetLastError();
+	bool noPeer = IsPipeDisconnected(err);
+	if (m_isserver) {
+		if (err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA) {
+			DisconnectNamedPipe(m_hSerial);
+		}
+		if (ConnectNamedPipe(m_hSerial, NULL)) {
+			if (PeekNamedPipe(m_hSerial, NULL, 0, NULL, &available, NULL)) return true;
+		} else if (GetLastError() == ERROR_PIPE_CONNECTED) {
+			return true;
+		}
+		if (disconnected) *disconnected = noPeer || IsPipeDisconnected(GetLastError());
+		return false;
+	}
+	if (noPeer) Initialize(m_pipename, m_pipeserv);
+	if (disconnected) *disconnected = noPeer;
+	return false;
+}
+
+UINT CComPipe::FinishWrite()
+{
+	m_lastdatafail = 0;
+	m_lastdata = 0;
+	m_lastdatatime = 0;
+	return 1;
+}
+
+UINT CComPipe::ReliableRead(UINT8* pData)
+{
+	DWORD count = 0;
+	if (!EnsureConnected()) return 0;
+	if (!PeekNamedPipe(m_hSerial, NULL, 0, NULL, &count, NULL) || !count) return 0;
+	count = 0;
+	return ::ReadFile(m_hSerial, pData, 1, &count, NULL) && count == 1;
+}
+
+UINT CComPipe::ReliableWriteRetry()
+{
+	DWORD count = 0;
+	bool disconnected;
+	if (!m_lastdatafail) return 1;
+	if (!EnsureConnected(&disconnected)) {
+		// 未接続なら送信データは虚空に消える
+		return disconnected ? FinishWrite() : 0;
+	}
+	if (!::WriteFile(m_hSerial, &m_lastdata, 1, &count, NULL)) {
+		if (IsPipeDisconnected(GetLastError())) return FinishWrite();
+		return 0;
+	}
+	if (count != 1) return 0;
+	return FinishWrite();
+}
+
 
 /**
  * 読み込み
@@ -115,6 +202,7 @@ bool CComPipe::Initialize(LPCTSTR pipename, LPCTSTR servername)
  */
 UINT CComPipe::Read(UINT8* pData)
 {
+	if (m_reliable) return ReliableRead(pData);
 	DWORD dwReadSize;
 	if (m_hSerial == INVALID_HANDLE_VALUE) {
 		return 0;
@@ -149,40 +237,24 @@ UINT CComPipe::Read(UINT8* pData)
  */
 UINT CComPipe::Write(UINT8 cData)
 {
-	UINT ret;
-	DWORD dwWrittenSize;
-	if (m_hSerial == INVALID_HANDLE_VALUE) {
-		m_lastdatafail = 1;
-		return 0;
-	}
-	ret = (::WriteFile(m_hSerial, &cData, 1, &dwWrittenSize, NULL)) ? 1 : 0;
-	if(dwWrittenSize==0) {
-		DWORD err = GetLastError();
-		if(m_isserver){
-			if(err==ERROR_BROKEN_PIPE){
-				return 0;
-			}
-		}else{
-			if(err==ERROR_PIPE_NOT_CONNECTED){
-				return 0;
-			}
-		}
-		if(m_lastdatafail && GetTickCount() - m_lastdatatime > 1000){
-			m_lastdatafail = 0;
-			m_lastdata = 0;
-			m_lastdatatime = 0;
-			return 1; // バッファデータが減りそうにないならあきらめる（毎秒1byte(8bit)は流石にあり得ない）
-		}
-		m_lastdatafail = 1;
+	if (m_reliable) {
+		if (m_lastdatafail) return 0;
 		m_lastdata = cData;
-		m_lastdatatime = GetTickCount();
-		return 0;
-	}else{
-		m_lastdatafail = 0;
-		m_lastdata = 0;
-		m_lastdatatime = 0;
+		m_lastdatafail = 1;
+		return ReliableWriteRetry();
 	}
-	return ret;
+	DWORD dwWrittenSize = 0;
+	if (m_hSerial == INVALID_HANDLE_VALUE) return FinishWrite();
+	BOOL result = ::WriteFile(m_hSerial, &cData, 1, &dwWrittenSize, NULL);
+	if (!result && IsPipeDisconnected(GetLastError())) return FinishWrite();
+	if (result && dwWrittenSize == 1) return FinishWrite();
+	if (m_lastdatafail && GetTickCount() - m_lastdatatime > 1000) {
+		return FinishWrite(); // バッファデータが減りそうにないならあきらめる
+	}
+	m_lastdatafail = 1;
+	m_lastdata = cData;
+	m_lastdatatime = GetTickCount();
+	return 0;
 }
 
 /**
@@ -191,36 +263,17 @@ UINT CComPipe::Write(UINT8 cData)
  */
 UINT CComPipe::WriteRetry()
 {
-	UINT ret;
-	DWORD dwWrittenSize;
-	if(m_lastdatafail){
-		if (m_hSerial == INVALID_HANDLE_VALUE) {
-			return 0;
+	if (m_reliable) return ReliableWriteRetry();
+	if (m_lastdatafail) {
+		DWORD dwWrittenSize = 0;
+		if (m_hSerial == INVALID_HANDLE_VALUE) return FinishWrite();
+		BOOL result = ::WriteFile(m_hSerial, &m_lastdata, 1, &dwWrittenSize, NULL);
+		if (!result && IsPipeDisconnected(GetLastError())) return FinishWrite();
+		if (result && dwWrittenSize == 1) return FinishWrite();
+		if (GetTickCount() - m_lastdatatime > 1000) {
+			return FinishWrite(); // バッファデータが減りそうにないならあきらめる
 		}
-		ret = (::WriteFile(m_hSerial, &m_lastdata, 1, &dwWrittenSize, NULL)) ? 1 : 0;
-		if(dwWrittenSize==0) {
-			DWORD err = GetLastError();
-			if(m_isserver){
-				if(err==ERROR_BROKEN_PIPE){
-					return 1; // 常時成功扱い
-				}
-			}else{
-				if(err==ERROR_PIPE_NOT_CONNECTED){
-					return 1; // 常時成功扱い
-				}
-			}
-			if(m_lastdatafail && GetTickCount() - m_lastdatatime > 1000){
-				m_lastdatafail = 0;
-				m_lastdata = 0;
-				m_lastdatatime = 0;
-				return 1; // バッファデータが減りそうにないならあきらめる（毎秒1byte(8bit)は流石にあり得ない）
-			}
-			return 0;
-		}
-		m_lastdatafail = 0;
-		m_lastdata = 0;
-		m_lastdatatime = 0;
-		return ret;
+		return 0;
 	}
 	return 1;
 }
@@ -231,6 +284,7 @@ UINT CComPipe::WriteRetry()
  */
 UINT CComPipe::LastWriteSuccess()
 {
+	if (m_reliable) return !m_lastdatafail;
 	if(m_lastdatafail && GetTickCount() - m_lastdatatime > 3000){
 		return 1; // 3秒間バッファデータが減りそうにないならあきらめる
 	}
@@ -254,6 +308,7 @@ UINT CComPipe::LastWriteSuccess()
  */
 UINT8 CComPipe::GetStat()
 {
+	if (m_reliable) return EnsureConnected() ? 0x80 : 0xe1;
 	UINT8 ret = 0xa0;
 	DWORD dwReadSize;
 	if (m_hSerial == INVALID_HANDLE_VALUE) {
@@ -297,6 +352,7 @@ INTPTR CComPipe::Message(UINT nMessage, INTPTR nParam)
 	{
 		case COMMSG_PURGE:
 			{
+				if (m_reliable) break; // 受信破棄要求で保留中の送信データを消さない
 				m_lastdatafail = 0;
 				m_lastdata = 0;
 				m_lastdatatime = 0;

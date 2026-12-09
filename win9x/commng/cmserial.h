@@ -9,6 +9,7 @@
 
 #define SERIAL_OVERLAP_COUNT	4
 #define SERIAL_BLOCKBUFFER_SIZE_MAX	128
+#define SERIAL_RELIABLE_WRITE_MAX	1024
 
 /**
  * 速度テーブル
@@ -52,6 +53,12 @@ private:
 	int m_blockbuffer_pos;		/*!< ブロックバッファ書き込み位置 */
 	int m_blockbuffer_size;		/*!< ブロックバッファサイズ */
 
+	UINT8 m_reliablewrite_buf[SERIAL_RELIABLE_WRITE_MAX];
+	bool m_reliable; // 新方式
+	UINT m_reliablewrite_pos;	// 送信完了済みのバイト数
+	UINT m_reliablewrite_size;	// 保留中のブロックサイズ
+	UINT ReliableWriteBlock(const UINT8 *data, UINT size);
+	UINT ReliableWriteRetry();
 	bool m_fixedspeed;	/*!< 通信速度固定 */
 	UINT8 m_lastdata; // 最後に送ろうとしたデータ
 	UINT8 m_lastdatafail; // データを送るのに失敗していたら0以外
@@ -59,6 +66,18 @@ private:
 
 	UINT8 m_errorstat; // エラー状態 (bit0: パリティ, bit1: オーバーラン, bit2: フレーミング)
 
+	// 通信設定や信号線状態の変更保留用
+	DWORD m_pendingSpeed;
+	UINT8 m_pendingMode;
+	bool m_speedPending;
+	bool m_modePending;
+	UINT8 m_command;
+	bool m_commandValid;
+	bool m_breakOutput;
+	DWORD m_breakTick;
+
+	void ApplyConfig();
+	void ApplyCommand(UINT8 cmd);
 	bool Initialize(UINT nPort, UINT8 cParam, UINT32 nSpeed, UINT8 fixedspeed, UINT8 DSRcheck);
 	void CheckCommError(DWORD errorcode);
 };

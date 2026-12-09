@@ -201,6 +201,7 @@ static void trace_fmt_exOGL(const char* fmt, ...)
 static void npdisp_releaseScreen(bool resize = false, bool preserveCursor = false);
 static void npdisp_createScreen(bool resize, bool preserveCursor);
 static void npdisp_createStockGdiObjects(void);
+static void npdisp_recreateGdiObjects(void);
 
 NPDISP npdisp = { 0 };
 NPDISP_WINDOWS npdispwin = { 0 };
@@ -438,6 +439,7 @@ void npdispcs_shutdown(void)
 static void npdisp_func_NP2Initialize(UINT16 dpiX, UINT16 dpiY, UINT16 width, UINT16 height, UINT16 bpp, UINT8 isWin9x, UINT8 isWin30, UINT16 vramSelector, UINT32 bmpinfoAddr, UINT32 beginAccessAddr, UINT32 endAccessAddr, UINT32 dcibufAddr, UINT32 dciBeginAccessAddr, UINT32 dciEndAccessAddr, UINT32 dciDestroySurfaceAddr, UINT32 vramLinearAddr, UINT32 vramPhysicalAddr, UINT32 ddCallbacksAddr, UINT32 ddSurfaceCallbacksAddr, UINT32 ddHalInfoAddr, UINT32 ddModeInfoAddr, UINT32 ddPaletteCallbacksAddr, UINT32 ddVidMemAddr, UINT32 ddBridgeInfoAddr, UINT32 d3dGlobalDriverDataAddr, UINT32 d3dHalCallbacksAddr)
 {
 	bool resize = npdisp.enabled && npdisp.active;
+	const UINT32 oldBpp = npdisp.bpp;
 	npdisp_gdi_diag_dump("INITIALIZE");
 
 	npdisp.gdiInfoAddr = 0;
@@ -493,6 +495,11 @@ static void npdisp_func_NP2Initialize(UINT16 dpiX, UINT16 dpiY, UINT16 width, UI
 
 	// Win3.0の256色モードの初期化時だけ固定グレーの順序が逆なので更新
 	npdisp_palette_setStaticGray(npdisp.isWin30);
+
+	// 色数が変更された場合はペン・ブラシを再生成
+	if (resize && oldBpp != npdisp.bpp) {
+		npdisp_recreateGdiObjects();
+	}
 
 	TRACEOUT(("NPDISP INIT OS flags=%04x Win30=%u Win9x=%u bpp=%u",
 		winFlags, npdisp.isWin30, npdisp.isWin9x, npdisp.bpp));
@@ -7042,6 +7049,76 @@ static void npdisp_createStockGdiObjects(void)
 			if (npdispwin.brushesIdx == 0) npdispwin.brushesIdx = 1;
 		}
 	}
+}
+
+// 色数変更に伴うペン・ブラシの色変換など
+static void npdisp_recreateGdiObjects(void)
+{
+    GdiFlush();
+
+    // ペン再生成
+    for (auto it = npdispwin.pens.begin();
+         it != npdispwin.pens.end(); ++it) {
+        NPDISP_HOSTPEN& pen = it->second;
+
+        if (pen.lpen.opnStyle == PS_NULL) continue;
+
+        NPDISP_HOSTPEN newPen = pen;
+        newPen.pen = NULL;
+        newPen.actualColorNum = 0;
+        newPen.actualColor = 0;
+
+        npdisp_createPen(&newPen);
+        if (!newPen.pen) continue;
+
+        // 新しいペンの生成に成功してから旧ペンを解放
+        if (pen.pen) {
+            npdisp_deselectGdiObject(
+                pen.pen, OBJ_PEN, GetStockObject(NULL_PEN));
+
+            if (!DeleteObject(pen.pen)) {
+                DeleteObject(newPen.pen);
+                continue;
+            }
+        }
+
+        pen = newPen;
+    }
+
+    // ブラシ再生成
+    for (auto it = npdispwin.brushes.begin();
+         it != npdispwin.brushes.end(); ++it) {
+        NPDISP_HOSTBRUSH& brush = it->second;
+
+        // 色変換を伴う単色ブラシ・ハッチブラシのみ対象
+        if (brush.lbrush.lbStyle != NPDISP_BRUSH_STYLE_SOLID &&
+            brush.lbrush.lbStyle != NPDISP_BRUSH_STYLE_HATCHED) {
+            continue;
+        }
+
+        NPDISP_HOSTBRUSH newBrush = brush;
+        newBrush.brs = NULL;
+        newBrush.actualColorNum = 0;
+        newBrush.actualColor = 0;
+        newBrush.actualColor2 = 0;
+        newBrush.actualColor2Ratio = 0.0;
+
+        npdisp_createBrush(&newBrush);
+        if (!newBrush.brs) continue;
+
+        // 新しいブラシの生成に成功してから旧ブラシを解放
+        if (brush.brs) {
+            npdisp_deselectGdiObject(
+                brush.brs, OBJ_BRUSH, GetStockObject(NULL_BRUSH));
+
+            if (!DeleteObject(brush.brs)) {
+                DeleteObject(newBrush.brs);
+                continue;
+            }
+        }
+
+        brush = newBrush;
+    }
 }
 
 static void npdisp_releaseScreen(bool resize, bool preserveCursor) {
